@@ -1,12 +1,17 @@
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y wget tar && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y wget tar curl && rm -rf /var/lib/apt/lists/*
 
-RUN wget -q https://github.com -O /tmp/sf.tar \
-    && tar -xf /tmp/sf.tar -C /tmp \
-    && mv /tmp/stockfish/stockfish-ubuntu-x86-64-avx2 /usr/local/bin/stockfish \
+# Automatically fetch and extract the Stockfish 19 Linux x86-64 binary
+RUN URL=$(curl -s https://github.com | grep "browser_download_url" | grep -E "linux-x86-64|ubuntu-x86-64" | head -n 1 | cut -d '"' -f 4) \
+    && echo "Downloading: $URL" \
+    && wget -q "$URL" -O /tmp/sf_archive \
+    && mkdir -p /tmp/sf_extracted \
+    && tar -xf /tmp/sf_archive -C /tmp/sf_extracted \
+    && SF_BIN=$(find /tmp/sf_extracted -type f -name "stockfish*" ! -name "*.tar*" ! -name "*.gz" | head -n 1) \
+    && mv "$SF_BIN" /usr/local/bin/stockfish \
     && chmod +x /usr/local/bin/stockfish \
-    && rm -rf /tmp/sf.tar /tmp/stockfish
+    && rm -rf /tmp/sf_archive /tmp/sf_extracted
 
 WORKDIR /app
 
@@ -24,4 +29,3 @@ ENV HASH=128
 EXPOSE 10000
 
 CMD ["gunicorn", "-b", "0.0.0.0:10000", "--workers", "1", "--threads", "4", "--timeout", "120", "stockfish_server:app"]
-
