@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 RUN apt-get update && apt-get install -y wget tar curl && rm -rf /var/lib/apt/lists/*
 
-RUN URL=$(curl -s https://github.com/Yxnig/Stockfish-19/edit/main/Dockerfile | grep "browser_download_url" | grep -E "linux-x86-64|ubuntu-x86-64" | head -n 1 | cut -d '"' -f 4) \
+RUN URL=$(curl -s https://github.com | grep "browser_download_url" | grep -E "linux-x86-64|ubuntu-x86-64" | head -n 1 | cut -d '"' -f 4) \
     && echo "Downloading: $URL" \
     && wget -q "$URL" -O /tmp/sf_archive \
     && mkdir -p /tmp/sf_extracted \
