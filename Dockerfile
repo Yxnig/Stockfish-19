@@ -17,10 +17,11 @@ COPY stockfish_server.py .
 
 ENV STOCKFISH_PATH=/usr/local/bin/stockfish
 ENV HOST=0.0.0.0
-ENV PORT=7860
-ENV THREADS=2
-ENV HASH=2048
+ENV PORT=10000
+ENV THREADS=1
+ENV HASH=128
 
-EXPOSE 7860
+EXPOSE 10000
 
-CMD ["gunicorn", "-b", "0.0.0.0:7860", "--workers", "1", "--threads", "4", "--timeout", "120", "stockfish_server:app"]
+CMD ["gunicorn", "-b", "0.0.0.0:10000", "--workers", "1", "--threads", "4", "--timeout", "120", "stockfish_server:app"]
+
