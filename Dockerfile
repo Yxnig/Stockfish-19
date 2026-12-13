@@ -1,52 +1,22 @@
+# Stockfish 19 + the HTTP server, for Render (Docker web service)
+FROM python:3.12-slim
 
-FROM python:3.11-slim
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    tar \
-    ca-certificates \
-    libstdc++6 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Download official Stockfish 19 for Linux x86-64
-RUN set -eux; \
-    mkdir -p /opt/stockfish; \
-    curl -fL \
-      "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz" \
-      -o /tmp/stockfish.tar.gz; \
-    tar -xzf /tmp/stockfish.tar.gz -C /opt/stockfish; \
-    SF_BIN="$(find /opt/stockfish -type f -name 'stockfish*' ! -name '*.nnue' | head -n 1)"; \
-    if [ -z "$SF_BIN" ]; then \
-      echo "ERROR: Stockfish executable not found"; \
-      find /opt/stockfish -type f; \
-      exit 1; \
-    fi; \
-    chmod +x "$SF_BIN"; \
-    ln -sf "$SF_BIN" /usr/local/bin/stockfish; \
-    rm /tmp/stockfish.tar.gz; \
-    echo "Stockfish 19 installed"; \
-    printf 'uci\nquit\n' | /usr/local/bin/stockfish 2>&1 | grep -m1 'Stockfish 19'
+# official Stockfish 19 build for Linux (universal: picks the best code for the CPU it runs on)
+ADD https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz /tmp/stockfish.tar.gz
+RUN tar -xzf /tmp/stockfish.tar.gz -C /tmp \
+ && cp /tmp/stockfish/stockfish-linux-x86-64-universal /usr/local/bin/stockfish \
+ && chmod +x /usr/local/bin/stockfish \
+ && rm -rf /tmp/stockfish /tmp/stockfish.tar.gz
 
 WORKDIR /app
-
 COPY requirements.txt .
-
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-
+RUN pip install --no-cache-dir -r requirements.txt
 COPY stockfish_server.py .
 
-# Keep neural network files available to the engine
-RUN find /opt/stockfish -type f -name '*.nnue' \
-    -exec cp {} /app/ \;
-
 ENV STOCKFISH_PATH=/usr/local/bin/stockfish
-ENV HOST=0.0.0.0
-ENV PORT=10000
+# small defaults that fit Render's free/starter plans; raise them on a bigger plan
 ENV THREADS=1
 ENV HASH=128
-ENV PYTHONUNBUFFERED=1
 
-EXPOSE 10000
-
-CMD ["gunicorn", "--bind", "0.0.0.0:10000", "--workers", "1", "--threads", "4", "--timeout", "120", "stockfish_server:app"]
+# Render gives the port in $PORT. One worker (one engine), several request threads.
+CMD gunicorn --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 4 --timeout 300 stockfish_server:app
