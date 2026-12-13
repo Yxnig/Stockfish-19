@@ -18,9 +18,16 @@ Settings (environment variables):
 Only set HOST=0.0.0.0 if you need another device (like a phone) to reach it, and
 then also set a TOKEN.
 
-POST /analyse   {"fen": "...", "depth": 18, "movetime": 2000, "searchmoves": "e2e4 d2d4"}
-  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 18, "stalemate_avoided": false}
+POST /analyse   {"fen": "...", "depth": 18, "movetime": 2000, "searchmoves": "e2e4 d2d4",
+                 "moves": "e2e4 e7e5 ...", "brilliant": true}
+  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 18,
+                 "stalemate_avoided": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
+
+moves        the game so far (UCI, from the standard start position). With it, Stockfish knows about
+             repetitions and the 50-move rule: it avoids a draw by repetition when it is winning and
+             takes one when it is worse. That is the accurate way to do "anti-repetition".
+brilliant    among moves that are (almost) as good as the best one, prefer a sound piece sacrifice.
 
 Stalemate guard: if you are clearly winning and the engine's move would stalemate the
 opponent, that move is thrown out and the next best one is searched instead.
@@ -84,7 +91,46 @@ FEN_RE = re.compile(
     r"^[pnbrqkPNBRQK1-8/]{15,90} [wb] (?:-|[KQkq]{1,4}) (?:-|[a-h][36])(?: \d{1,3} \d{1,4})?\Z"
 )
 MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+PIECE_VALUES = {"p": 1, "n": 3, "b": 3, "r": 5, "q": 9}
+BRILLIANT_WINDOW_CP = int(os.environ.get("BRILLIANT_WINDOW", "12"))   # max eval loss vs the best move
+BRILLIANT_MULTIPV = int(os.environ.get("BRILLIANT_MULTIPV", "5"))     # how many candidate moves to compare
+BRILLIANT_MIN_SAC = 2          # pawns of material given up (a minor piece is 3)
+BRILLIANT_MAX_CP = 900         # not when you are already crushing
+BRILLIANT_MIN_CP = -150        # not when you are already lost
+
+
+def material_diff(fen, me_white):
+    """Material (pawn units) of 'me' minus the opponent, read from a FEN."""
+    w = b = 0
+    for ch in fen.split(" ")[0]:
+        v = PIECE_VALUES.get(ch.lower())
+        if v:
+            if ch.isupper():
+                w += v
+            else:
+                b += v
+    return (w - b) if me_white else (b - w)
+
+
+def fen_key(fen):
+    return " ".join(fen.split(" ")[:3])
+
+
+def line_score(line):
+    """Centipawn-like score of a PV line (mates become very large numbers)."""
+    if line.get("mate") is not None:
+        m = line["mate"]
+        return (100000 - abs(m) * 10) * (1 if m > 0 else -1)
+    return line.get("cp") if line.get("cp") is not None else 0
+
 PERFT_RE = re.compile(r"^([a-h][1-8][a-h][1-8][qrbn]?):\s*\d+\s*$")
+
+# On Render the server is on the public internet: never run it without a password
+if os.environ.get("RENDER") and not TOKEN:
+    raise SystemExit(
+        "Set a TOKEN environment variable in the Render dashboard (Environment tab). "
+        "Without it anyone on the internet could use your server."
+    )
 
 app = Flask(__name__)
 
@@ -133,40 +179,94 @@ class Engine:
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def _restart(self):
+        try:
+            if self.proc:
+                self.proc.kill()
+        except Exception:
+            pass
+        self.proc = None
+        self._start()
+
     # ---------- helpers (call only while holding the lock) ----------
-    def _search(self, fen, depth, movetime, searchmoves=None):
-        """Returns (bestmove, cp, mate, reached_depth) from the side to move's point of view."""
-        self._send(f"position fen {fen}")
+    @staticmethod
+    def _pos_plus(poscmd, mv_list):
+        """The position command with extra moves appended."""
+        extra = " ".join(mv_list)
+        if " moves " in poscmd or poscmd.endswith(" moves"):
+            return poscmd + " " + extra
+        return poscmd + " moves " + extra
+
+    def _fen_of(self, poscmd):
+        """FEN of a position, using Stockfish's own 'd' command."""
+        self._send(poscmd)
+        self._send("d")
+        self._send("isready")
+        fen = None
+        while True:
+            line = self._readline()
+            if line.startswith("Fen:"):
+                fen = line[4:].strip()
+            elif line == "readyok":
+                break
+        return fen
+
+    def _resolve_position(self, fen, moves):
+        """Use the game's move history when it really leads to this FEN, otherwise the plain FEN."""
+        if moves:
+            cmd = "position startpos moves " + " ".join(moves)
+            try:
+                got = self._fen_of(cmd)
+            except RuntimeError:
+                # Stockfish 19 exits when a move in the history is illegal (for example in a game
+                # mode that does not start from the normal position): restart it, use the plain FEN
+                self._restart()
+                got = None
+            if got and fen_key(got) == fen_key(fen):
+                return cmd, True
+        return f"position fen {fen}", False
+
+    def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1):
+        """Returns dict(best, cp, mate, depth, lines) - scores are from the side to move's point of view."""
+        self._send(f"setoption name MultiPV value {multipv}")
+        self._send(poscmd)
         go = f"go depth {depth} movetime {movetime}"
         if searchmoves:
             go += " searchmoves " + " ".join(searchmoves)  # must be last
         self._send(go)
 
-        cp = None
-        mate = None
+        lines = {}
         reached = 0
         best = None
         while True:
             line = self._readline()
             if line.startswith("info") and " score " in line and " pv " in line:
+                mi = re.search(r"\bmultipv (\d+)", line)
+                idx = int(mi.group(1)) if mi else 1
+                entry = {"cp": None, "mate": None, "pv": []}
                 m = re.search(r"\bdepth (\d+)", line)
                 if m:
-                    reached = int(m.group(1))
+                    entry["depth"] = int(m.group(1))
+                    if idx == 1:
+                        reached = entry["depth"]
                 m = re.search(r"\bscore cp (-?\d+)", line)
                 if m:
-                    cp, mate = int(m.group(1)), None
+                    entry["cp"] = int(m.group(1))
                 m = re.search(r"\bscore mate (-?\d+)", line)
                 if m:
-                    mate, cp = int(m.group(1)), None
+                    entry["mate"] = int(m.group(1))
+                entry["pv"] = line.split(" pv ", 1)[1].split()
+                lines[idx] = entry
             elif line.startswith("bestmove"):
                 parts = line.split()
                 best = parts[1] if len(parts) > 1 else None
                 break
-        return best, cp, mate, reached
+        first = lines.get(1, {})
+        return {"best": best, "cp": first.get("cp"), "mate": first.get("mate"), "depth": reached, "lines": lines}
 
-    def _legal_moves(self, fen):
+    def _legal_moves(self, poscmd):
         """All legal moves, using Stockfish's own move generator (go perft 1)."""
-        self._send(f"position fen {fen}")
+        self._send(poscmd)
         self._send("go perft 1")
         moves = []
         while True:
@@ -178,9 +278,9 @@ class Engine:
                 break
         return moves
 
-    def _result_after(self, fen, move):
+    def _result_after(self, poscmd, move):
         """'checkmate', 'stalemate' or None for the position after playing `move`."""
-        self._send(f"position fen {fen} moves {move}")
+        self._send(self._pos_plus(poscmd, [move]))
         self._send("go depth 1")
         mate0 = False
         no_move = False
@@ -196,14 +296,64 @@ class Engine:
             return "checkmate" if mate0 else "stalemate"
         return None
 
+    def _pick_brilliant(self, fen, poscmd, res, window):
+        """Among moves that are almost as good as the best, prefer a sound material sacrifice."""
+        lines = res["lines"]
+        if 1 not in lines:
+            return None
+        best_score = line_score(lines[1])
+        if best_score > BRILLIANT_MAX_CP or best_score < BRILLIANT_MIN_CP:
+            return None
+        me_white = fen.split(" ")[1] == "w"
+        base = material_diff(fen, me_white)
+        found = []
+        for idx in sorted(lines):
+            l = lines[idx]
+            pv = [m for m in l["pv"] if MOVE_RE.match(m)]
+            if not pv or l.get("mate") is not None:
+                continue
+            sc = line_score(l)
+            if sc < best_score - window:
+                continue
+            plies = min(len(pv), 6)
+            if plies % 2:
+                plies -= 1          # end after the opponent's reply, so recaptures are counted
+            if plies < 2:
+                continue
+            after = self._fen_of(self._pos_plus(poscmd, pv[:plies]))
+            if not after:
+                continue
+            sac = base - material_diff(after, me_white)
+            if sac >= BRILLIANT_MIN_SAC:
+                found.append((sc, sac, pv[0], l))
+        if not found:
+            return None
+        found.sort(key=lambda f: (f[0], f[1]), reverse=True)
+        sc, sac, move, l = found[0]
+        return move, l
+
     # ---------- public ----------
-    def analyse(self, fen, depth, movetime, searchmoves=None):
+    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None):
+        window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
                 self._start()
             try:
-                # no "ucinewgame": the engine keeps its hash table between moves
-                best, cp, mate, reached = self._search(fen, depth, movetime, searchmoves)
+                # use the game history when it matches (repetition + 50-move rule awareness)
+                poscmd, history_used = self._resolve_position(fen, moves)
+
+                mpv = BRILLIANT_MULTIPV if brilliant else 1
+                res = self._search(poscmd, depth, movetime, searchmoves, mpv)
+                best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
+
+                # --- brilliant hunter ---
+                sacrifice = False
+                if brilliant and best:
+                    pick = self._pick_brilliant(fen, poscmd, res, window)
+                    if pick:
+                        move, l = pick
+                        sacrifice = True
+                        best, cp, mate = move, l.get("cp"), l.get("mate")
 
                 # --- stalemate guard ---
                 avoided = False
@@ -211,18 +361,19 @@ class Engine:
                 if best and clearly_winning and not (mate is not None and mate > 0):
                     banned = set()
                     for _ in range(4):
-                        if self._result_after(fen, best) != "stalemate":
+                        if self._result_after(poscmd, best) != "stalemate":
                             break
                         avoided = True
+                        sacrifice = False
                         banned.add(best)
-                        pool = searchmoves or self._legal_moves(fen)
+                        pool = searchmoves or self._legal_moves(poscmd)
                         others = [m for m in pool if m not in banned]
                         if not others:
                             break
-                        best2, cp2, mate2, reached2 = self._search(fen, depth, max(300, movetime // 2), others)
-                        if not best2 or best2 == "(none)":
+                        r2 = self._search(poscmd, depth, max(300, movetime // 2), others, 1)
+                        if not r2["best"] or r2["best"] == "(none)":
                             break
-                        best, cp, mate, reached = best2, cp2, mate2, reached2
+                        best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
             except Exception:
                 # restart next time if anything went wrong
                 try:
@@ -241,6 +392,8 @@ class Engine:
             "mate": None if mate is None else sign * mate,
             "depth": reached,
             "stalemate_avoided": avoided,
+            "sacrifice": sacrifice,
+            "history_used": history_used,
         }
 
 
@@ -278,8 +431,20 @@ def analyse_endpoint():
             return jsonify({"error": "invalid searchmoves"}), 400
         searchmoves = parts
 
+    # optional: the game so far (UCI moves from the start position)
+    moves = None
+    raw_moves = data.get("moves")
+    if isinstance(raw_moves, str) and raw_moves.strip():
+        parts = raw_moves.split()
+        if len(parts) <= 800 and all(MOVE_RE.match(p) for p in parts):
+            moves = parts
+        else:
+            return jsonify({"error": "invalid moves"}), 400
+
+    brilliant = bool(data.get("brilliant", False))
+
     try:
-        result = engine.analyse(fen.strip(), depth, movetime, searchmoves)
+        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant)
     except Exception:
         return jsonify({"error": "engine error"}), 500
     if not result["bestmove"]:
