@@ -21,18 +21,27 @@ then also set a TOKEN.
 POST /analyse   {"fen": "...", "depth": 18, "movetime": 2000, "searchmoves": "e2e4 d2d4",
                  "moves": "e2e4 e7e5 ...", "brilliant": true}
   ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 18,
-                 "stalemate_avoided": false, "sacrifice": false, "history_used": true}
+                 "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
 
 moves        the game so far (UCI, from the standard start position). With it, Stockfish knows about
              repetitions and the 50-move rule: it avoids a draw by repetition when it is winning and
              takes one when it is worse. That is the accurate way to do "anti-repetition".
 brilliant    among moves that are (almost) as good as the best one, prefer a sound piece sacrifice.
+extend       if the search was still changing its mind (new best move / dropping evaluation) at the end,
+             search up to 50% longer.
+ponder       (default on, env PONDER=0 turns it off) after answering, keep searching the position after
+             our move and the reply we expect. When the opponent plays it, the next search starts from a
+             warm hash table: effectively more thinking time, the biggest gain against another engine.
+stalemate    "auto stalemate": when you are LOSING (evaluation -1.5 or worse, or the opponent is clearly
+             ahead in material) and a legal move stalemates the opponent, play it - a guaranteed draw.
+             (When you are winning, the opposite is guaranteed: a stalemating move is never played.)
 
 Stalemate guard: if you are clearly winning and the engine's move would stalemate the
 opponent, that move is thrown out and the next best one is searched instead.
 """
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -82,9 +91,13 @@ HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
 MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
+# pondering: keep thinking about the expected reply while the opponent is on move
+PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
 
 # a win is "clear" from this many centipawns on (stalemate guard only matters then)
 CLEAR_WIN_CP = 150
+# "losing" for the auto-stalemate rescue (centipawns, from the side to move)
+LOSING_CP = -150
 
 # 4-6 field FEN, only legal characters (no line breaks, so nothing can be injected)
 FEN_RE = re.compile(
@@ -141,15 +154,20 @@ class Engine:
     def __init__(self):
         self.lock = threading.Lock()
         self.proc = None
+        self.q = None
+        self.pondering = False
 
     # ---------- low level ----------
     def _send(self, text):
         self.proc.stdin.write(text + "\n")
         self.proc.stdin.flush()
 
-    def _readline(self):
-        line = self.proc.stdout.readline()
-        if line == "":
+    def _readline(self, timeout=None):
+        try:
+            line = self.q.get(timeout=timeout or (MAX_MS / 1000.0 + 60))
+        except queue.Empty:
+            raise RuntimeError("engine timeout")
+        if line is None:
             raise RuntimeError("engine closed")
         return line.strip()
 
@@ -166,6 +184,19 @@ class Engine:
             text=True,
             bufsize=1,
         )
+        # a reader thread drains the engine output all the time: while it ponders it prints a lot
+        self.q = queue.Queue()
+        self.pondering = False
+
+        def pump(proc, q):
+            try:
+                for line in proc.stdout:
+                    q.put(line.rstrip("\r\n"))
+            except Exception:
+                pass
+            q.put(None)
+
+        threading.Thread(target=pump, args=(self.proc, self.q), daemon=True).start()
         self._send("uci")
         self._wait_for("uciok")
         self._send(f"setoption name Threads value {THREADS}")
@@ -178,6 +209,22 @@ class Engine:
 
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
+
+    def _stop_pondering(self):
+        """Stops the background search (its hash-table work stays, which is the whole point)."""
+        if not self.pondering:
+            return
+        self.pondering = False
+        self._send("stop")
+        while not self._readline(timeout=15).startswith("bestmove"):
+            pass
+
+    def _start_pondering(self, poscmd, best, reply):
+        """Think about the position after our move and the opponent's expected reply."""
+        self._send("setoption name MultiPV value 1")
+        self._send(self._pos_plus(poscmd, [best, reply]))
+        self._send("go infinite")
+        self.pondering = True
 
     def _restart(self):
         try:
@@ -236,6 +283,7 @@ class Engine:
         self._send(go)
 
         lines = {}
+        trace = []
         reached = 0
         best = None
         while True:
@@ -257,12 +305,14 @@ class Engine:
                     entry["mate"] = int(m.group(1))
                 entry["pv"] = line.split(" pv ", 1)[1].split()
                 lines[idx] = entry
+                if idx == 1 and entry["pv"] and "depth" in entry:
+                    trace.append((entry["depth"], entry["pv"][0], line_score(entry)))
             elif line.startswith("bestmove"):
                 parts = line.split()
                 best = parts[1] if len(parts) > 1 else None
                 break
         first = lines.get(1, {})
-        return {"best": best, "cp": first.get("cp"), "mate": first.get("mate"), "depth": reached, "lines": lines}
+        return {"best": best, "cp": first.get("cp"), "mate": first.get("mate"), "depth": reached, "lines": lines, "trace": trace}
 
     def _legal_moves(self, poscmd):
         """All legal moves, using Stockfish's own move generator (go perft 1)."""
@@ -295,6 +345,24 @@ class Engine:
         if no_move:
             return "checkmate" if mate0 else "stalemate"
         return None
+
+    @staticmethod
+    def _unstable(trace):
+        """True when the last iterations still changed their mind: worth a little more time."""
+        by_depth = {}
+        for depth, move, score in trace:
+            by_depth[depth] = (move, score)
+        depths = sorted(by_depth)
+        if len(depths) < 4 or depths[-1] < 10:
+            return False
+        last = depths[-4:]
+        moves = {by_depth[d][0] for d in last}
+        scores = [by_depth[d][1] for d in last]
+        if len(moves) > 1:
+            return True                      # the best move changed recently
+        if abs(scores[-1]) < 100000 and max(scores[:-1]) - scores[-1] >= 40:
+            return True                      # the evaluation just dropped
+        return False
 
     def _pick_brilliant(self, fen, poscmd, res, window):
         """Among moves that are almost as good as the best, prefer a sound material sacrifice."""
@@ -333,18 +401,31 @@ class Engine:
         return move, l
 
     # ---------- public ----------
-    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None):
+    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None):
         window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
                 self._start()
             try:
+                self._stop_pondering()   # the opponent has moved: end the background search
+                ponder = PONDER_DEFAULT if ponder is None else ponder
+
                 # use the game history when it matches (repetition + 50-move rule awareness)
                 poscmd, history_used = self._resolve_position(fen, moves)
 
                 mpv = BRILLIANT_MULTIPV if brilliant else 1
                 res = self._search(poscmd, depth, movetime, searchmoves, mpv)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
+
+                # --- smarter time use: if the engine was still changing its mind, give it more time ---
+                extended = False
+                if extend and best and best != "(none)" and self._unstable(res["trace"]):
+                    more = min(max(300, movetime // 2), MAX_MS)
+                    r2 = self._search(poscmd, depth, more, searchmoves, mpv)
+                    if r2["best"] and r2["best"] != "(none)":
+                        res = r2
+                        best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
+                        extended = True
 
                 # --- brilliant hunter ---
                 sacrifice = False
@@ -354,6 +435,24 @@ class Engine:
                         move, l = pick
                         sacrifice = True
                         best, cp, mate = move, l.get("cp"), l.get("mate")
+
+                # --- auto stalemate: when losing, take an immediate stalemate (= a draw) if there is one ---
+                stalemate_played = False
+                if stalemate_mode and best:
+                    me_white_now = fen.split(" ")[1] == "w"
+                    mat = material_diff(fen, me_white_now)
+                    losing = (
+                        (cp is not None and cp <= LOSING_CP)
+                        or (mate is not None and mate < 0)
+                        or (mat <= -3 and (cp is None or cp <= -80))
+                    )
+                    if losing:
+                        for cand in (searchmoves or self._legal_moves(poscmd)):
+                            if self._result_after(poscmd, cand) == "stalemate":
+                                best, cp, mate = cand, 0, None
+                                stalemate_played = True
+                                sacrifice = False
+                                break
 
                 # --- stalemate guard ---
                 avoided = False
@@ -374,8 +473,15 @@ class Engine:
                         if not r2["best"] or r2["best"] == "(none)":
                             break
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
+
+                # --- pondering: think on the opponent's time about the move we expect them to play ---
+                if ponder and best and not sacrifice and not avoided and not stalemate_played:
+                    pv = (res["lines"].get(1) or {}).get("pv") or []
+                    if len(pv) >= 2 and pv[0] == best and MOVE_RE.match(pv[1]):
+                        self._start_pondering(poscmd, best, pv[1])
             except Exception:
                 # restart next time if anything went wrong
+                self.pondering = False
                 try:
                     self.proc.kill()
                 except Exception:
@@ -392,8 +498,11 @@ class Engine:
             "mate": None if mate is None else sign * mate,
             "depth": reached,
             "stalemate_avoided": avoided,
+            "stalemate_played": stalemate_played,
             "sacrifice": sacrifice,
             "history_used": history_used,
+            "extended": extended,
+            "pondering": self.pondering,
         }
 
 
@@ -442,9 +551,13 @@ def analyse_endpoint():
             return jsonify({"error": "invalid moves"}), 400
 
     brilliant = bool(data.get("brilliant", False))
+    stalemate_mode = bool(data.get("stalemate", False))
+    extend = bool(data.get("extend", False))
+    ponder = data.get("ponder")
+    ponder = None if ponder is None else bool(ponder)
 
     try:
-        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant)
+        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
     except Exception:
         return jsonify({"error": "engine error"}), 500
     if not result["bestmove"]:
