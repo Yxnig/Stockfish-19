@@ -18,9 +18,9 @@ Settings (environment variables):
 Only set HOST=0.0.0.0 if you need another device (like a phone) to reach it, and
 then also set a TOKEN.
 
-POST /analyse   {"fen": "...", "depth": 22, "movetime": 2000, "searchmoves": "e2e4 d2d4",
+POST /analyse   {"fen": "...", "depth": 55, "movetime": 2000, "searchmoves": "e2e4 d2d4",
                  "moves": "e2e4 e7e5 ...", "brilliant": true}
-  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 22,
+  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 55,
                  "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
 
@@ -520,9 +520,9 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", 22))
+        depth = int(data.get("depth", 55))
     except (TypeError, ValueError):
-        depth = 22
+        depth = 55
     depth = max(1, min(depth, MAX_DEPTH))
 
     try:
