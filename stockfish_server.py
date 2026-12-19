@@ -9,7 +9,7 @@ Settings (environment variables):
   HOST            address to listen on               (default: 127.0.0.1 = this PC only)
   PORT            port                               (default: 5000)
   TOKEN           optional password; clients must send it in the X-Token header
-  THREADS, HASH   engine threads / hash size in MB   (default: ALL cores / 45% of your RAM, max 8 GB)
+  THREADS, HASH   engine threads / hash size in MB   (default: ALL cores / 60% of your RAM, max 8 GB)
   MAX_DEPTH       highest depth a client may ask for (default: 99)
   MAX_MS          hard time cap per request in ms    (default: 120000)
   SYZYGY_PATH     optional folder with Syzygy endgame tablebase files (.rtbw / .rtbz).
@@ -18,9 +18,9 @@ Settings (environment variables):
 Only set HOST=0.0.0.0 if you need another device (like a phone) to reach it, and
 then also set a TOKEN.
 
-POST /analyse   {"fen": "...", "depth": 55, "movetime": 2000, "searchmoves": "e2e4 d2d4",
+POST /analyse   {"fen": "...", "depth": 25, "movetime": 2000, "searchmoves": "e2e4 d2d4",
                  "moves": "e2e4 e7e5 ...", "brilliant": true}
-  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 55,
+  ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 25,
                  "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
 
@@ -55,7 +55,7 @@ TOKEN = os.environ.get("TOKEN", "")
 
 
 def default_hash_mb():
-    """Hash table size: 45% of your RAM (between 256 MB and 8 GB). More hash = stronger play."""
+    """Hash table size: 60% of your RAM (between 256 MB and 8 GB). More hash = stronger play."""
     try:
         if os.name == "nt":
             import ctypes
@@ -331,7 +331,7 @@ class Engine:
     def _result_after(self, poscmd, move):
         """'checkmate', 'stalemate' or None for the position after playing `move`."""
         self._send(self._pos_plus(poscmd, [move]))
-        self._send("go depth 2")
+        self._send("go depth 1")
         mate0 = False
         no_move = False
         while True:
@@ -469,7 +469,7 @@ class Engine:
                         others = [m for m in pool if m not in banned]
                         if not others:
                             break
-                        r2 = self._search(poscmd, depth, max(300, movetime // 2), others, 1)
+                        r2 = self._search(poscmd, depth, max(350, movetime // 2), others, 1)
                         if not r2["best"] or r2["best"] == "(none)":
                             break
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
@@ -520,9 +520,9 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", 55))
+        depth = int(data.get("depth", 25))
     except (TypeError, ValueError):
-        depth = 55
+        depth = 25
     depth = max(1, min(depth, MAX_DEPTH))
 
     try:
@@ -537,7 +537,7 @@ def analyse_endpoint():
     if isinstance(raw, str) and raw.strip():
         parts = raw.split()
         if len(parts) > 256 or not all(MOVE_RE.match(p) for p in parts):
-            return jsonify({"error": "invalid searchmoves"}), 400
+            return jsonify({"error": "invalid searchmoves"}), 450
         searchmoves = parts
 
     # optional: the game so far (UCI moves from the start position)
