@@ -9,7 +9,7 @@ Settings (environment variables):
   HOST            address to listen on               (default: 127.0.0.1 = this PC only)
   PORT            port                               (default: 5000)
   TOKEN           optional password; clients must send it in the X-Token header
-  THREADS, HASH   engine threads / hash size in MB   (default: ALL cores / 45% of your RAM, max 8 GB)
+  THREADS, HASH   engine threads / hash size in MB   (container-aware defaults; max 8 threads / 4 GB hash)
   MAX_DEPTH       highest depth a client may ask for (default: 99)
   MAX_MS          hard time cap per request in ms    (default: 120000)
   SYZYGY_PATH     optional folder with Syzygy endgame tablebase files (.rtbw / .rtbz).
@@ -28,8 +28,7 @@ moves        the game so far (UCI, from the standard start position). With it, S
              repetitions and the 50-move rule: it avoids a draw by repetition when it is winning and
              takes one when it is worse. That is the accurate way to do "anti-repetition".
 brilliant    among moves that are (almost) as good as the best one, prefer a sound piece sacrifice.
-extend       if the search was still changing its mind (new best move / dropping evaluation) at the end,
-             search up to 50% longer.
+extend       if the search is still unstable near the end, reserve time for a deeper follow-up search.
 ponder       (default on, env PONDER=0 turns it off) after answering, keep searching the position after
              our move and the reply we expect. When the opponent plays it, the next search starts from a
              warm hash table: effectively more thinking time, the biggest gain against another engine.
@@ -54,8 +53,25 @@ PORT = int(os.environ.get("PORT", "5000"))
 TOKEN = os.environ.get("TOKEN", "")
 
 
-def default_hash_mb():
-    """Hash table size: 45% of your RAM (between 256 MB and 8 GB). More hash = stronger play."""
+def _available_memory_mb():
+    """Return the best available estimate of this process/container memory limit."""
+    limits = []
+    try:
+        with open("/sys/fs/cgroup/memory.max", "r") as f:
+            raw = f.read().strip()
+        if raw != "max":
+            value = int(raw)
+            if value > 0:
+                limits.append(value // (1024 * 1024))
+    except Exception:
+        pass
+    try:
+        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r") as f:
+            value = int(f.read().strip())
+        if 0 < value < (1 << 60):
+            limits.append(value // (1024 * 1024))
+    except Exception:
+        pass
     try:
         if os.name == "nt":
             import ctypes
@@ -72,29 +88,33 @@ def default_hash_mb():
                     ("ullAvailVirtual", ctypes.c_ulonglong),
                     ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
                 ]
-
             st = MemStatus()
             st.dwLength = ctypes.sizeof(MemStatus)
             ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
-            total_mb = st.ullTotalPhys // (1024 * 1024)
+            limits.append(st.ullTotalPhys // (1024 * 1024))
         else:
             with open("/proc/meminfo") as f:
-                total_mb = int(f.readline().split()[1]) // 1024
-        return max(256, min(8192, int(total_mb * 0.4)))
+                limits.append(int(f.readline().split()[1]) // 1024)
     except Exception:
-        return 1024
+        pass
+    return min(limits) if limits else 1024
 
 
-# full power by default: every core and a big hash table
-THREADS = int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))
+def default_hash_mb():
+    """Use a safe fraction of actual container RAM for Stockfish's transposition table."""
+    try:
+        total_mb = _available_memory_mb()
+        return max(64, min(4096, int(total_mb * 0.30)))
+    except Exception:
+        return 256
+
+# Resource-aware defaults: avoid over-allocating CPU or host RAM in a container.
+THREADS = max(1, min(8, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
 MAX_MS = int(os.environ.get("MAX_MS", "20000"))
-DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "24"))
-DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "4000"))
-# Dedicated forced-mate probe, run before normal evaluation.
-MATE_SEARCH_MOVES = max(1, min(20, int(os.environ.get("MATE_SEARCH_MOVES", "8"))))
-MATE_SEARCH_MS = max(100, min(MAX_MS, int(os.environ.get("MATE_SEARCH_MS", "1200"))))
+DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
+DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "8000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -322,47 +342,6 @@ class Engine:
         first = lines.get(1, {})
         return {"best": best, "cp": first.get("cp"), "mate": first.get("mate"), "depth": reached, "lines": lines, "trace": trace}
 
-    def _mate_search(self, poscmd, mate_moves, movetime, searchmoves=None):
-        """Return a move only when Stockfish proves a forced mate for the side to move."""
-        self._send("setoption name MultiPV value 1")
-        self._send(poscmd)
-        go = f"go mate {mate_moves} movetime {movetime}"
-        if searchmoves:
-            go += " searchmoves " + " ".join(searchmoves)
-        self._send(go)
-
-        best = None
-        cp = None
-        mate = None
-        reached = 0
-        pv = []
-        while True:
-            line = self._readline()
-            if line.startswith("info") and " score " in line:
-                dm = re.search(r"\\bdepth (\\d+)", line)
-                if dm:
-                    reached = max(reached, int(dm.group(1)))
-                mm = re.search(r"\\bscore mate (-?\\d+)", line)
-                if mm:
-                    mate = int(mm.group(1))
-                    pm = re.search(r"\\b pv (.+)$", line)
-                    if pm:
-                        pv = pm.group(1).split()
-                cm = re.search(r"\\bscore cp (-?\\d+)", line)
-                if cm and mate is None:
-                    cp = int(cm.group(1))
-            elif line.startswith("bestmove"):
-                parts = line.split()
-                best = parts[1] if len(parts) > 1 else None
-                break
-
-        # A mate score must be positive from the side-to-move perspective.
-        if best and MOVE_RE.match(best) and mate is not None and mate > 0:
-            return {"best": best, "cp": cp, "mate": mate, "depth": reached,
-                    "lines": {1: {"cp": cp, "mate": mate, "pv": pv}},
-                    "trace": [], "mate_search": True}
-        return None
-
     def _legal_moves(self, poscmd):
         """All legal moves, using Stockfish's own move generator (go perft 1)."""
         self._send(poscmd)
@@ -404,12 +383,15 @@ class Engine:
         depths = sorted(by_depth)
         if len(depths) < 4 or depths[-1] < 10:
             return False
-        last = depths[-4:]
-        moves = {by_depth[d][0] for d in last}
+        last = depths[-5:]
+        moves = [by_depth[d][0] for d in last]
         scores = [by_depth[d][1] for d in last]
-        if len(moves) > 1:
-            return True                      # the best move changed recently
-        if abs(scores[-1]) < 100000 and max(scores[:-1]) - scores[-1] >= 40:
+        if len(set(moves[-3:])) > 1:
+            return True                      # best move still changing near the end
+        finite = [x for x in scores if abs(x) < 100000]
+        if len(finite) >= 3 and max(finite) - min(finite) >= 55:
+            return True                      # evaluation is swinging in a tactical position
+        if abs(scores[-1]) < 100000 and max(scores[:-1]) - scores[-1] >= 30:
             return True                      # the evaluation just dropped
         return False
 
@@ -450,7 +432,7 @@ class Engine:
         return move, l
 
     # ---------- public ----------
-    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None, mate_search=True):
+    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None):
         window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
@@ -467,32 +449,20 @@ class Engine:
                 # Reserve part of the request budget for a deeper follow-up search.
                 # Repeating the same depth would not help when the first search already
                 # reached its depth limit, so the second pass raises the depth ceiling.
-                # First look for a proven short forced mate. If none is found within the
-                # configured limit, fall back to the normal full-strength search.
-                res = None
-                if mate_search:
-                    mate_budget = min(MATE_SEARCH_MS, max(100, movetime // 3))
-                    res = self._mate_search(
-                        poscmd, MATE_SEARCH_MOVES, mate_budget, searchmoves
-                    )
-
-                if res is None:
-                    first_time = max(100, int(movetime * 0.70)) if extend else movetime
-                    res = self._search(poscmd, depth, first_time, searchmoves, mpv)
+                first_time = max(100, int(movetime * 0.65)) if extend else movetime
+                res = self._search(poscmd, depth, first_time, searchmoves, mpv)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
-                mate_found_first = bool(res.get("mate_search"))
 
                 extended = False
                 remaining_time = max(0, movetime - first_time)
                 if (
                     extend
-                    and not mate_found_first
                     and remaining_time >= 300
                     and best
                     and best != "(none)"
                     and self._unstable(res["trace"])
                 ):
-                    deeper_depth = min(MAX_DEPTH, depth + 8)
+                    deeper_depth = min(MAX_DEPTH, depth + 12)
                     r2 = self._search(poscmd, deeper_depth, remaining_time, searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
@@ -504,7 +474,7 @@ class Engine:
                 # Never allow optional sacrifice/brilliant selection to replace that line.
                 mate_priority = mate is not None and mate > 0
                 sacrifice = False
-                if brilliant and best and not mate_priority and not mate_found_first:
+                if brilliant and best and not mate_priority:
                     pick = self._pick_brilliant(fen, poscmd, res, window)
                     if pick:
                         move, l = pick
@@ -550,7 +520,7 @@ class Engine:
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
 
                 # --- pondering: think on the opponent's time about the move we expect them to play ---
-                if ponder and best and not mate_found_first and not sacrifice and not avoided and not stalemate_played:
+                if ponder and best and not sacrifice and not avoided and not stalemate_played:
                     pv = (res["lines"].get(1) or {}).get("pv") or []
                     if len(pv) >= 2 and pv[0] == best and MOVE_RE.match(pv[1]):
                         self._start_pondering(poscmd, best, pv[1])
@@ -579,7 +549,6 @@ class Engine:
             "extended": extended,
             "pondering": self.pondering,
             "mate_priority": bool(mate is not None and mate > 0),
-            "mate_search_found": bool(locals().get("mate_found_first", False)),
             "principal_variation": ((res.get("lines", {}).get(1) or {}).get("pv") or []),
         }
 
@@ -634,13 +603,9 @@ def analyse_endpoint():
     extend = data.get("extend", True) is True
     ponder = data.get("ponder")
     ponder = None if ponder is None else (ponder is True)
-    mate_search = data.get("mate_search", True) is True
 
     try:
-        result = engine.analyse(
-            fen.strip(), depth, movetime, searchmoves, moves, brilliant, None,
-            stalemate_mode, extend, ponder, mate_search
-        )
+        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
     except Exception:
         return jsonify({"error": "engine error"}), 500
     if not result["bestmove"]:
@@ -657,6 +622,7 @@ if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
     print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
     print(f"default search: depth {DEFAULT_DEPTH}, {DEFAULT_MOVETIME} ms; adaptive extension enabled by default")
+    print("search mode: MultiPV 1 unless brilliant mode is explicitly requested; full-strength settings")
     print("strength limiting: disabled; Skill Level: 20; forced-mate priority: enabled")
     if SYZYGY_PATH:
         print(f"Syzygy tablebases: {SYZYGY_PATH}")
