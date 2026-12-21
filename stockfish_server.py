@@ -92,6 +92,9 @@ MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
 MAX_MS = int(os.environ.get("MAX_MS", "20000"))
 DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "24"))
 DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "4000"))
+# Dedicated forced-mate probe, run before normal evaluation.
+MATE_SEARCH_MOVES = max(1, min(20, int(os.environ.get("MATE_SEARCH_MOVES", "8"))))
+MATE_SEARCH_MS = max(100, min(MAX_MS, int(os.environ.get("MATE_SEARCH_MS", "1200"))))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -319,6 +322,47 @@ class Engine:
         first = lines.get(1, {})
         return {"best": best, "cp": first.get("cp"), "mate": first.get("mate"), "depth": reached, "lines": lines, "trace": trace}
 
+    def _mate_search(self, poscmd, mate_moves, movetime, searchmoves=None):
+        """Return a move only when Stockfish proves a forced mate for the side to move."""
+        self._send("setoption name MultiPV value 1")
+        self._send(poscmd)
+        go = f"go mate {mate_moves} movetime {movetime}"
+        if searchmoves:
+            go += " searchmoves " + " ".join(searchmoves)
+        self._send(go)
+
+        best = None
+        cp = None
+        mate = None
+        reached = 0
+        pv = []
+        while True:
+            line = self._readline()
+            if line.startswith("info") and " score " in line:
+                dm = re.search(r"\\bdepth (\\d+)", line)
+                if dm:
+                    reached = max(reached, int(dm.group(1)))
+                mm = re.search(r"\\bscore mate (-?\\d+)", line)
+                if mm:
+                    mate = int(mm.group(1))
+                    pm = re.search(r"\\b pv (.+)$", line)
+                    if pm:
+                        pv = pm.group(1).split()
+                cm = re.search(r"\\bscore cp (-?\\d+)", line)
+                if cm and mate is None:
+                    cp = int(cm.group(1))
+            elif line.startswith("bestmove"):
+                parts = line.split()
+                best = parts[1] if len(parts) > 1 else None
+                break
+
+        # A mate score must be positive from the side-to-move perspective.
+        if best and MOVE_RE.match(best) and mate is not None and mate > 0:
+            return {"best": best, "cp": cp, "mate": mate, "depth": reached,
+                    "lines": {1: {"cp": cp, "mate": mate, "pv": pv}},
+                    "trace": [], "mate_search": True}
+        return None
+
     def _legal_moves(self, poscmd):
         """All legal moves, using Stockfish's own move generator (go perft 1)."""
         self._send(poscmd)
@@ -406,7 +450,7 @@ class Engine:
         return move, l
 
     # ---------- public ----------
-    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None):
+    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None, mate_search=True):
         window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
@@ -423,14 +467,26 @@ class Engine:
                 # Reserve part of the request budget for a deeper follow-up search.
                 # Repeating the same depth would not help when the first search already
                 # reached its depth limit, so the second pass raises the depth ceiling.
-                first_time = max(100, int(movetime * 0.70)) if extend else movetime
-                res = self._search(poscmd, depth, first_time, searchmoves, mpv)
+                # First look for a proven short forced mate. If none is found within the
+                # configured limit, fall back to the normal full-strength search.
+                res = None
+                if mate_search:
+                    mate_budget = min(MATE_SEARCH_MS, max(100, movetime // 3))
+                    res = self._mate_search(
+                        poscmd, MATE_SEARCH_MOVES, mate_budget, searchmoves
+                    )
+
+                if res is None:
+                    first_time = max(100, int(movetime * 0.70)) if extend else movetime
+                    res = self._search(poscmd, depth, first_time, searchmoves, mpv)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
+                mate_found_first = bool(res.get("mate_search"))
 
                 extended = False
                 remaining_time = max(0, movetime - first_time)
                 if (
                     extend
+                    and not mate_found_first
                     and remaining_time >= 300
                     and best
                     and best != "(none)"
@@ -448,7 +504,7 @@ class Engine:
                 # Never allow optional sacrifice/brilliant selection to replace that line.
                 mate_priority = mate is not None and mate > 0
                 sacrifice = False
-                if brilliant and best and not mate_priority:
+                if brilliant and best and not mate_priority and not mate_found_first:
                     pick = self._pick_brilliant(fen, poscmd, res, window)
                     if pick:
                         move, l = pick
@@ -494,7 +550,7 @@ class Engine:
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
 
                 # --- pondering: think on the opponent's time about the move we expect them to play ---
-                if ponder and best and not sacrifice and not avoided and not stalemate_played:
+                if ponder and best and not mate_found_first and not sacrifice and not avoided and not stalemate_played:
                     pv = (res["lines"].get(1) or {}).get("pv") or []
                     if len(pv) >= 2 and pv[0] == best and MOVE_RE.match(pv[1]):
                         self._start_pondering(poscmd, best, pv[1])
@@ -523,6 +579,7 @@ class Engine:
             "extended": extended,
             "pondering": self.pondering,
             "mate_priority": bool(mate is not None and mate > 0),
+            "mate_search_found": bool(locals().get("mate_found_first", False)),
             "principal_variation": ((res.get("lines", {}).get(1) or {}).get("pv") or []),
         }
 
@@ -577,9 +634,13 @@ def analyse_endpoint():
     extend = data.get("extend", True) is True
     ponder = data.get("ponder")
     ponder = None if ponder is None else (ponder is True)
+    mate_search = data.get("mate_search", True) is True
 
     try:
-        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
+        result = engine.analyse(
+            fen.strip(), depth, movetime, searchmoves, moves, brilliant, None,
+            stalemate_mode, extend, ponder, mate_search
+        )
     except Exception:
         return jsonify({"error": "engine error"}), 500
     if not result["bestmove"]:
