@@ -13,9 +13,7 @@ Settings (environment variables):
   MAX_DEPTH       highest depth a client may ask for (default: 99)
   MAX_MS          hard time cap per request in ms    (default: 120000)
   SYZYGY_PATH     optional folder with Syzygy endgame tablebase files (.rtbw / .rtbz).
-                  With them the engine plays supported endgames of up to 5-7 pieces perfectly.
-  ADAPTIVE_DEPTH_BONUS extra depth ceiling for unstable positions (default: 8)
-  ADAPTIVE_TIME_FACTOR extra search-time multiplier for unstable positions (default: 1.5)
+                  With them the engine plays every endgame of up to 5-7 pieces perfectly.
 
 Only set HOST=0.0.0.0 if you need another device (like a phone) to reach it, and
 then also set a TOKEN.
@@ -23,7 +21,7 @@ then also set a TOKEN.
 POST /analyse   {"fen": "...", "depth": 30, "movetime": 2000, "searchmoves": "e2e4 d2d4",
                  "moves": "e2e4 e7e5 ...", "brilliant": true}
   ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 30,
-                 "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
+                 "mate_priority": false, "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
 
 moves        the game so far (UCI, from the standard start position). With it, Stockfish knows about
@@ -90,10 +88,8 @@ def default_hash_mb():
 # full power by default: every core and a big hash table
 THREADS = int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
-MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "60"))
-MAX_MS = int(os.environ.get("MAX_MS", "30000"))
-ADAPTIVE_DEPTH_BONUS = int(os.environ.get("ADAPTIVE_DEPTH_BONUS", "8"))
-ADAPTIVE_TIME_FACTOR = float(os.environ.get("ADAPTIVE_TIME_FACTOR", "1.5"))
+MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
+MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -205,8 +201,6 @@ class Engine:
         self._wait_for("uciok")
         self._send(f"setoption name Threads value {THREADS}")
         self._send(f"setoption name Hash value {HASH_MB}")
-        self._send("setoption name Skill Level value 20")
-        self._send("setoption name UCI_LimitStrength value false")
         self._send("setoption name Move Overhead value 30")
         if SYZYGY_PATH:
             self._send(f"setoption name SyzygyPath value {SYZYGY_PATH}")
@@ -426,18 +420,21 @@ class Engine:
                 # --- smarter time use: if the engine was still changing its mind, give it more time ---
                 extended = False
                 if extend and best and best != "(none)" and self._unstable(res["trace"]):
-                    # Give unstable positions both extra time AND a higher depth ceiling.
-                    more = min(max(500, int(movetime * (ADAPTIVE_TIME_FACTOR - 1.0))), MAX_MS)
-                    deeper = min(MAX_DEPTH, depth + max(1, ADAPTIVE_DEPTH_BONUS))
-                    r2 = self._search(poscmd, deeper, more, searchmoves, mpv)
+                    more = min(max(300, movetime // 2), MAX_MS)
+                    r2 = self._search(poscmd, depth, more, searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
                         extended = True
 
-                # --- brilliant hunter ---
+                # --- forced-mate priority ---
+                # If Stockfish has found a forced mate for the side to move,
+                # do not let the optional brilliant-sacrifice selector replace it.
+                mate_priority = mate is not None and mate > 0
+
+                # --- brilliant hunter (never override a confirmed forced mate) ---
                 sacrifice = False
-                if brilliant and best:
+                if brilliant and best and not mate_priority:
                     pick = self._pick_brilliant(fen, poscmd, res, window)
                     if pick:
                         move, l = pick
@@ -504,6 +501,7 @@ class Engine:
             "bestmove": best if best and MOVE_RE.match(best) else None,
             "eval": None if cp is None else round(sign * cp / 100.0, 2),
             "mate": None if mate is None else sign * mate,
+            "mate_priority": mate is not None and mate > 0,
             "depth": reached,
             "stalemate_avoided": avoided,
             "stalemate_played": stalemate_played,
@@ -528,15 +526,15 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", 40))
+        depth = int(data.get("depth", 30))
     except (TypeError, ValueError):
-        depth = 40
+        depth = 30
     depth = max(1, min(depth, MAX_DEPTH))
 
     try:
-        movetime = int(data.get("movetime", 8000))
+        movetime = int(data.get("movetime", MAX_MS))
     except (TypeError, ValueError):
-        movetime = 8000
+        movetime = MAX_MS
     movetime = max(100, min(movetime, MAX_MS))  # engine thinks at most this long
 
     # optional: only consider these moves (space separated UCI), used for anti-repetition
@@ -560,8 +558,7 @@ def analyse_endpoint():
 
     brilliant = bool(data.get("brilliant", False))
     stalemate_mode = bool(data.get("stalemate", False))
-    # Adaptive extension is on by default; clients can explicitly disable it.
-    extend = data.get("extend", True) is not False
+    extend = bool(data.get("extend", False))
     ponder = data.get("ponder")
     ponder = None if ponder is None else bool(ponder)
 
@@ -582,7 +579,6 @@ def health():
 if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
     print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
-    print(f"adaptive search: +{ADAPTIVE_DEPTH_BONUS} depth, time factor {ADAPTIVE_TIME_FACTOR}; pondering: {PONDER_DEFAULT}")
     if SYZYGY_PATH:
         print(f"Syzygy tablebases: {SYZYGY_PATH}")
     if HOST != "127.0.0.1" and not TOKEN:
