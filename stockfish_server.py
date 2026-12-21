@@ -89,7 +89,9 @@ def default_hash_mb():
 THREADS = int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
-MAX_MS = int(os.environ.get("MAX_MS", "120000"))
+MAX_MS = int(os.environ.get("MAX_MS", "20000"))
+DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "40"))
+DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "8000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -414,14 +416,25 @@ class Engine:
                 poscmd, history_used = self._resolve_position(fen, moves)
 
                 mpv = BRILLIANT_MULTIPV if brilliant else 1
-                res = self._search(poscmd, depth, movetime, searchmoves, mpv)
+
+                # Reserve part of the request budget for a deeper follow-up search.
+                # Repeating the same depth would not help when the first search already
+                # reached its depth limit, so the second pass raises the depth ceiling.
+                first_time = max(100, int(movetime * 0.70)) if extend else movetime
+                res = self._search(poscmd, depth, first_time, searchmoves, mpv)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
 
-                # --- smarter time use: if the engine was still changing its mind, give it more time ---
                 extended = False
-                if extend and best and best != "(none)" and self._unstable(res["trace"]):
-                    more = min(max(300, movetime // 2), MAX_MS)
-                    r2 = self._search(poscmd, depth, more, searchmoves, mpv)
+                remaining_time = max(0, movetime - first_time)
+                if (
+                    extend
+                    and remaining_time >= 300
+                    and best
+                    and best != "(none)"
+                    and self._unstable(res["trace"])
+                ):
+                    deeper_depth = min(MAX_DEPTH, depth + 8)
+                    r2 = self._search(poscmd, deeper_depth, remaining_time, searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
@@ -520,15 +533,15 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", 30))
+        depth = int(data.get("depth", DEFAULT_DEPTH))
     except (TypeError, ValueError):
-        depth = 30
+        depth = DEFAULT_DEPTH
     depth = max(1, min(depth, MAX_DEPTH))
 
     try:
-        movetime = int(data.get("movetime", MAX_MS))
+        movetime = int(data.get("movetime", DEFAULT_MOVETIME))
     except (TypeError, ValueError):
-        movetime = MAX_MS
+        movetime = DEFAULT_MOVETIME
     movetime = max(100, min(movetime, MAX_MS))  # engine thinks at most this long
 
     # optional: only consider these moves (space separated UCI), used for anti-repetition
@@ -550,11 +563,12 @@ def analyse_endpoint():
         else:
             return jsonify({"error": "invalid moves"}), 400
 
-    brilliant = bool(data.get("brilliant", False))
-    stalemate_mode = bool(data.get("stalemate", False))
-    extend = bool(data.get("extend", False))
+    # Accept actual JSON booleans only; strings such as "false" must not become True.
+    brilliant = data.get("brilliant") is True
+    stalemate_mode = data.get("stalemate") is True
+    extend = data.get("extend", True) is True
     ponder = data.get("ponder")
-    ponder = None if ponder is None else bool(ponder)
+    ponder = None if ponder is None else (ponder is True)
 
     try:
         result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
@@ -573,6 +587,7 @@ def health():
 if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
     print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
+    print(f"default search: depth {DEFAULT_DEPTH}, {DEFAULT_MOVETIME} ms; adaptive extension enabled by default")
     if SYZYGY_PATH:
         print(f"Syzygy tablebases: {SYZYGY_PATH}")
     if HOST != "127.0.0.1" and not TOKEN:
