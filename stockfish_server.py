@@ -21,7 +21,7 @@ then also set a TOKEN.
 POST /analyse   {"fen": "...", "depth": 30, "movetime": 2000, "searchmoves": "e2e4 d2d4",
                  "moves": "e2e4 e7e5 ...", "brilliant": true}
   ->            {"bestmove": "e2e4", "eval": 0.31, "mate": null, "depth": 30,
-                 "mate_priority": false, "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
+                 "stalemate_avoided": false, "stalemate_played": false, "sacrifice": false, "history_used": true}
   eval is in pawns from White's point of view; mate is moves to mate (negative = against White).
 
 moves        the game so far (UCI, from the standard start position). With it, Stockfish knows about
@@ -89,7 +89,9 @@ def default_hash_mb():
 THREADS = int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
-MAX_MS = int(os.environ.get("MAX_MS", "120000"))
+MAX_MS = int(os.environ.get("MAX_MS", "20000"))
+DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "24"))
+DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "4000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -201,6 +203,9 @@ class Engine:
         self._wait_for("uciok")
         self._send(f"setoption name Threads value {THREADS}")
         self._send(f"setoption name Hash value {HASH_MB}")
+        # Explicitly disable Stockfish strength limiting and use its maximum skill setting.
+        self._send("setoption name Skill Level value 20")
+        self._send("setoption name UCI_LimitStrength value false")
         self._send("setoption name Move Overhead value 30")
         if SYZYGY_PATH:
             self._send(f"setoption name SyzygyPath value {SYZYGY_PATH}")
@@ -414,25 +419,34 @@ class Engine:
                 poscmd, history_used = self._resolve_position(fen, moves)
 
                 mpv = BRILLIANT_MULTIPV if brilliant else 1
-                res = self._search(poscmd, depth, movetime, searchmoves, mpv)
+
+                # Reserve part of the request budget for a deeper follow-up search.
+                # Repeating the same depth would not help when the first search already
+                # reached its depth limit, so the second pass raises the depth ceiling.
+                first_time = max(100, int(movetime * 0.70)) if extend else movetime
+                res = self._search(poscmd, depth, first_time, searchmoves, mpv)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
 
-                # --- smarter time use: if the engine was still changing its mind, give it more time ---
                 extended = False
-                if extend and best and best != "(none)" and self._unstable(res["trace"]):
-                    more = min(max(300, movetime // 2), MAX_MS)
-                    r2 = self._search(poscmd, depth, more, searchmoves, mpv)
+                remaining_time = max(0, movetime - first_time)
+                if (
+                    extend
+                    and remaining_time >= 300
+                    and best
+                    and best != "(none)"
+                    and self._unstable(res["trace"])
+                ):
+                    deeper_depth = min(MAX_DEPTH, depth + 8)
+                    r2 = self._search(poscmd, deeper_depth, remaining_time, searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
                         extended = True
 
                 # --- forced-mate priority ---
-                # If Stockfish has found a forced mate for the side to move,
-                # do not let the optional brilliant-sacrifice selector replace it.
+                # A positive mate score means the side to move has a forced win.
+                # Never allow optional sacrifice/brilliant selection to replace that line.
                 mate_priority = mate is not None and mate > 0
-
-                # --- brilliant hunter (never override a confirmed forced mate) ---
                 sacrifice = False
                 if brilliant and best and not mate_priority:
                     pick = self._pick_brilliant(fen, poscmd, res, window)
@@ -501,7 +515,6 @@ class Engine:
             "bestmove": best if best and MOVE_RE.match(best) else None,
             "eval": None if cp is None else round(sign * cp / 100.0, 2),
             "mate": None if mate is None else sign * mate,
-            "mate_priority": mate is not None and mate > 0,
             "depth": reached,
             "stalemate_avoided": avoided,
             "stalemate_played": stalemate_played,
@@ -509,6 +522,8 @@ class Engine:
             "history_used": history_used,
             "extended": extended,
             "pondering": self.pondering,
+            "mate_priority": bool(mate is not None and mate > 0),
+            "principal_variation": ((res.get("lines", {}).get(1) or {}).get("pv") or []),
         }
 
 
@@ -526,15 +541,15 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", 30))
+        depth = int(data.get("depth", DEFAULT_DEPTH))
     except (TypeError, ValueError):
-        depth = 30
+        depth = DEFAULT_DEPTH
     depth = max(1, min(depth, MAX_DEPTH))
 
     try:
-        movetime = int(data.get("movetime", MAX_MS))
+        movetime = int(data.get("movetime", DEFAULT_MOVETIME))
     except (TypeError, ValueError):
-        movetime = MAX_MS
+        movetime = DEFAULT_MOVETIME
     movetime = max(100, min(movetime, MAX_MS))  # engine thinks at most this long
 
     # optional: only consider these moves (space separated UCI), used for anti-repetition
@@ -556,11 +571,12 @@ def analyse_endpoint():
         else:
             return jsonify({"error": "invalid moves"}), 400
 
-    brilliant = bool(data.get("brilliant", False))
-    stalemate_mode = bool(data.get("stalemate", False))
-    extend = bool(data.get("extend", False))
+    # Accept actual JSON booleans only; strings such as "false" must not become True.
+    brilliant = data.get("brilliant") is True
+    stalemate_mode = data.get("stalemate") is True
+    extend = data.get("extend", True) is True
     ponder = data.get("ponder")
-    ponder = None if ponder is None else bool(ponder)
+    ponder = None if ponder is None else (ponder is True)
 
     try:
         result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
@@ -579,6 +595,8 @@ def health():
 if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
     print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
+    print(f"default search: depth {DEFAULT_DEPTH}, {DEFAULT_MOVETIME} ms; adaptive extension enabled by default")
+    print("strength limiting: disabled; Skill Level: 20; forced-mate priority: enabled")
     if SYZYGY_PATH:
         print(f"Syzygy tablebases: {SYZYGY_PATH}")
     if HOST != "127.0.0.1" and not TOKEN:
