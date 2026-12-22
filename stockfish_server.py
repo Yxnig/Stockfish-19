@@ -112,9 +112,9 @@ def default_hash_mb():
 THREADS = max(1, min(8, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
-MAX_MS = int(os.environ.get("MAX_MS", "20000"))
+MAX_MS = int(os.environ.get("MAX_MS", "30000"))
 DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
-DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "8000"))
+DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "12000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
@@ -432,7 +432,7 @@ class Engine:
         return move, l
 
     # ---------- public ----------
-    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None):
+    def analyse(self, fen, depth, movetime, searchmoves=None, moves=None, brilliant=False, window=None, stalemate_mode=False, extend=False, ponder=None, max_accuracy=False):
         window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
@@ -444,6 +444,9 @@ class Engine:
                 # use the game history when it matches (repetition + 50-move rule awareness)
                 poscmd, history_used = self._resolve_position(fen, moves)
 
+                # Max Accuracy is strict: one principal variation, no sacrifice preference.
+                if max_accuracy:
+                    brilliant = False
                 mpv = BRILLIANT_MULTIPV if brilliant else 1
 
                 # Reserve part of the request budget for a deeper follow-up search.
@@ -460,9 +463,12 @@ class Engine:
                     and remaining_time >= 300
                     and best
                     and best != "(none)"
-                    and self._unstable(res["trace"])
                 ):
-                    deeper_depth = min(MAX_DEPTH, depth + 12)
+                    # Always spend the reserved part of the time budget. If the
+                    # principal variation is unstable, search more aggressively;
+                    # otherwise still deepen the same position using the warm hash.
+                    unstable = self._unstable(res["trace"])
+                    deeper_depth = min(MAX_DEPTH, depth + (12 if unstable else 6))
                     r2 = self._search(poscmd, deeper_depth, remaining_time, searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
@@ -598,14 +604,15 @@ def analyse_endpoint():
             return jsonify({"error": "invalid moves"}), 400
 
     # Accept actual JSON booleans only; strings such as "false" must not become True.
-    brilliant = data.get("brilliant") is True
+    max_accuracy = data.get("max_accuracy") is True
+    brilliant = data.get("brilliant") is True and not max_accuracy
     stalemate_mode = data.get("stalemate") is True
     extend = data.get("extend", True) is True
     ponder = data.get("ponder")
     ponder = None if ponder is None else (ponder is True)
 
     try:
-        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder)
+        result = engine.analyse(fen.strip(), depth, movetime, searchmoves, moves, brilliant, None, stalemate_mode, extend, ponder, max_accuracy)
     except Exception:
         return jsonify({"error": "engine error"}), 500
     if not result["bestmove"]:
@@ -621,7 +628,7 @@ def health():
 if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
     print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
-    print(f"default search: depth {DEFAULT_DEPTH}, {DEFAULT_MOVETIME} ms; adaptive extension enabled by default")
+    print(f"default search: depth {DEFAULT_DEPTH}, {DEFAULT_MOVETIME} ms; full-budget adaptive deepening enabled by default")
     print("search mode: MultiPV 1 unless brilliant mode is explicitly requested; full-strength settings")
     print("strength limiting: disabled; Skill Level: 20; forced-mate priority: enabled")
     if SYZYGY_PATH:
