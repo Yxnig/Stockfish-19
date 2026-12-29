@@ -8,10 +8,17 @@ import subprocess
 import threading
 import time
 
-import chess
 from flask import Flask, jsonify, request
 
-from mate_classifier_hook import MateClassifierHook
+try:
+    import chess as _chess
+except Exception:
+    _chess = None
+
+try:
+    from mate_classifier_hook import MateClassifierHook as _MateClassifierHook
+except Exception:
+    _MateClassifierHook = None
 
 ENGINE_PATH = os.environ.get("STOCKFISH_PATH", "stockfish")
 HOST = os.environ.get("HOST", "127.0.0.1")
@@ -70,9 +77,9 @@ def _available_memory_mb():
 def default_hash_mb():
     try:
         total_mb = _available_memory_mb()
-        return max(64, min(4096, int(total_mb * 0.30)))
+        return max(64, min(4096, int(total_mb * 0.25)))
     except Exception:
-        return 256
+        return 128
 
 
 THREADS = max(1, min(8, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))))
@@ -107,13 +114,41 @@ if os.environ.get("RENDER") and not TOKEN:
 
 app = Flask(__name__)
 
-MATE_HOOK = MateClassifierHook(
-    weights_path=MATE_MODEL_PATH or None,
-    cache_size=65536,
-    order_threshold=0.35,
-    ext_threshold=0.85,
-    max_extensions_per_request=2,
-)
+
+class _NoopHook:
+    enabled = False
+    calls = 0
+    cache_hits = 0
+    inference_ms = 0.0
+
+    def reset_stats(self):
+        self.calls = 0
+        self.cache_hits = 0
+        self.inference_ms = 0.0
+
+    def order_moves(self, board, moves, movetime_ms):
+        return moves
+
+    def extension_plies(self, board, mate_plies, movetime_ms, used):
+        return mate_plies or 0, used
+
+
+def _init_mate_hook():
+    if _MateClassifierHook is None or not MATE_MODEL_PATH or not os.path.exists(MATE_MODEL_PATH):
+        return _NoopHook()
+    try:
+        return _MateClassifierHook(
+            weights_path=MATE_MODEL_PATH,
+            cache_size=65536,
+            order_threshold=0.35,
+            ext_threshold=0.85,
+            max_extensions_per_request=2,
+        )
+    except Exception:
+        return _NoopHook()
+
+
+MATE_HOOK = _init_mate_hook()
 
 
 def material_diff(fen, me_white):
@@ -452,8 +487,8 @@ class Engine:
 
                 MATE_HOOK.reset_stats()
                 ordered_searchmoves = list(searchmoves) if searchmoves else None
-                if use_classifier and not max_accuracy and ordered_searchmoves:
-                    board = chess.Board(fen)
+                if use_classifier and not max_accuracy and ordered_searchmoves and _chess is not None:
+                    board = _chess.Board(fen)
                     ordered_searchmoves = MATE_HOOK.order_moves(board, ordered_searchmoves, movetime)
 
                 if max_accuracy or mate_plies is not None:
@@ -479,8 +514,8 @@ class Engine:
                         extended = True
 
                 mate_priority = mate is not None and mate > 0
-                if allow_mate_ext and not max_accuracy and mate is not None:
-                    board = chess.Board(fen)
+                if allow_mate_ext and not max_accuracy and mate is not None and _chess is not None:
+                    board = _chess.Board(fen)
                     ext_plies, ext_used = MATE_HOOK.extension_plies(
                         board, abs(mate), effective_movetime, ext_used
                     )
@@ -672,7 +707,11 @@ def analyse_endpoint():
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "classifier_enabled": MATE_HOOK.enabled})
+    return jsonify({
+        "ok": True,
+        "classifier_enabled": MATE_HOOK.enabled,
+        "chess_available": _chess is not None,
+    })
 
 
 if __name__ == "__main__":
