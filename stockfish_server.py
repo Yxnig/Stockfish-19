@@ -1,5 +1,6 @@
 """
 Small HTTP server around a local Stockfish binary (use the Stockfish 19 build).
+Supports standard chess and Fischer Random (Chess960 / UCI_Chess960).
 """
 import os
 import queue
@@ -92,12 +93,14 @@ SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 SYZYGY_PROBE_DEPTH = int(os.environ.get("SYZYGY_PROBE_DEPTH", "1"))
 SYZYGY_PROBE_LIMIT = int(os.environ.get("SYZYGY_PROBE_LIMIT", "7"))
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
+CHESS960_DEFAULT = os.environ.get("CHESS960", "0") == "1"
 
 CLEAR_WIN_CP = 150
 LOSING_CP = -150
 
+# Accepts standard FEN castling rights (KQkq) and Chess960 Shredder/X-FEN rights (e.g. AHah, FAhd).
 FEN_RE = re.compile(
-    r"^[pnbrqkPNBRQK1-8/]{15,90} [wb] (?:-|[KQkq]{1,4}) (?:-|[a-h][36])(?: \d{1,3} \d{1,4})?\Z"
+    r"^[pnbrqkPNBRQK1-8/]{15,90} [wb] (?:-|[KQkqA-Ha-h]{1,8}) (?:-|[a-h][36])(?: \d{1,3} \d{1,4})?\Z"
 )
 MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
 PERFT_RE = re.compile(r"^([a-h][1-8][a-h][1-8][qrbn]?):\s*\d+\s*$")
@@ -181,6 +184,7 @@ class Engine:
         self.q = None
         self.pondering = False
         self.ponder_ctx = None
+        self.chess960 = CHESS960_DEFAULT
 
     def _send(self, text):
         self.proc.stdin.write(text + "\n")
@@ -198,6 +202,14 @@ class Engine:
     def _wait_for(self, token):
         while self._readline() != token:
             pass
+
+    def _apply_chess960_option(self, enabled):
+        flag = "true" if enabled else "false"
+        self._send(f"setoption name UCI_Chess960 value {flag}")
+        self._send("ucinewgame")
+        self._send("isready")
+        self._wait_for("readyok")
+        self.chess960 = bool(enabled)
 
     def _start(self):
         self.proc = subprocess.Popen(
@@ -232,8 +244,7 @@ class Engine:
             self._send(f"setoption name SyzygyPath value {SYZYGY_PATH}")
             self._send(f"setoption name SyzygyProbeDepth value {SYZYGY_PROBE_DEPTH}")
             self._send(f"setoption name SyzygyProbeLimit value {SYZYGY_PROBE_LIMIT}")
-        self._send("isready")
-        self._wait_for("readyok")
+        self._apply_chess960_option(self.chess960)
 
     def _alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -291,17 +302,21 @@ class Engine:
                 break
         return fen
 
-    def _resolve_position(self, fen, moves):
-        if moves:
+    def _resolve_position(self, fen, moves, chess960):
+        if moves and not chess960:
             cmd = "position startpos moves " + " ".join(moves)
             try:
                 got = self._fen_of(cmd)
             except RuntimeError:
                 self._restart()
+                self._apply_chess960_option(chess960)
                 got = None
             if got and fen_key(got) == fen_key(fen):
                 return cmd, True
-        return f"position fen {fen}", False
+        cmd = f"position fen {fen}"
+        if moves:
+            cmd += " moves " + " ".join(moves)
+        return cmd, False
 
     def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1, mate_plies=None):
         self._send(f"setoption name MultiPV value {multipv}")
@@ -469,10 +484,13 @@ class Engine:
         mate_plies=None,
         use_classifier=False,
         allow_mate_ext=False,
+        chess960=None,
     ):
         window = BRILLIANT_WINDOW_CP if window is None else window
+        want_960 = self.chess960 if chess960 is None else bool(chess960)
         with self.lock:
             if not self._alive():
+                self.chess960 = want_960
                 self._start()
             try:
                 ponder_hit = False
@@ -482,13 +500,16 @@ class Engine:
                         ponder_hit = True
                 self._stop_pondering()
 
+                if self.chess960 != want_960:
+                    self._apply_chess960_option(want_960)
+
                 ponder = PONDER_DEFAULT if ponder is None else ponder
-                poscmd, history_used = self._resolve_position(fen, moves)
+                poscmd, history_used = self._resolve_position(fen, moves, want_960)
 
                 MATE_HOOK.reset_stats()
                 ordered_searchmoves = list(searchmoves) if searchmoves else None
                 if use_classifier and not max_accuracy and ordered_searchmoves and _chess is not None:
-                    board = _chess.Board(fen)
+                    board = _chess.Board(fen, chess960=want_960)
                     ordered_searchmoves = MATE_HOOK.order_moves(board, ordered_searchmoves, movetime)
 
                 if max_accuracy or mate_plies is not None:
@@ -515,7 +536,7 @@ class Engine:
 
                 mate_priority = mate is not None and mate > 0
                 if allow_mate_ext and not max_accuracy and mate is not None and _chess is not None:
-                    board = _chess.Board(fen)
+                    board = _chess.Board(fen, chess960=want_960)
                     ext_plies, ext_used = MATE_HOOK.extension_plies(
                         board, abs(mate), effective_movetime, ext_used
                     )
@@ -614,6 +635,7 @@ class Engine:
             "pondering": pondering_now,
             "ponder_hit": ponder_hit,
             "mate_priority": mate_priority,
+            "chess960": want_960,
             "principal_variation": ((res.get("lines", {}).get(1) or {}).get("pv") or []),
             "classifier_calls": cls_calls,
             "classifier_cache_hits": cls_hits,
@@ -662,6 +684,11 @@ def analyse_endpoint():
         if len(parts) > 256 or not all(MOVE_RE.match(p) for p in parts):
             return jsonify({"error": "invalid searchmoves"}), 400
         searchmoves = parts
+    elif isinstance(raw, (list, tuple)) and raw:
+        parts = [str(p).strip() for p in raw]
+        if len(parts) > 256 or not all(MOVE_RE.match(p) for p in parts):
+            return jsonify({"error": "invalid searchmoves"}), 400
+        searchmoves = parts
 
     moves = None
     raw_moves = data.get("moves")
@@ -671,6 +698,9 @@ def analyse_endpoint():
             moves = parts
         else:
             return jsonify({"error": "invalid moves"}), 400
+
+    chess960 = data.get("chess960")
+    chess960 = None if chess960 is None else (chess960 is True)
 
     max_accuracy = data.get("max_accuracy") is True
     brilliant = data.get("brilliant") is True and not max_accuracy
@@ -697,6 +727,7 @@ def analyse_endpoint():
             mate_plies=mate_plies,
             use_classifier=use_classifier,
             allow_mate_ext=allow_mate_ext,
+            chess960=chess960,
         )
     except Exception:
         return jsonify({"error": "engine error"}), 500
@@ -711,12 +742,13 @@ def health():
         "ok": True,
         "classifier_enabled": MATE_HOOK.enabled,
         "chess_available": _chess is not None,
+        "chess960": engine.chess960,
     })
 
 
 if __name__ == "__main__":
     print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
-    print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
+    print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms, chess960: {CHESS960_DEFAULT}")
     if SYZYGY_PATH:
         print(f"Syzygy tablebases: {SYZYGY_PATH} (probe depth {SYZYGY_PROBE_DEPTH}, limit {SYZYGY_PROBE_LIMIT})")
     if HOST != "127.0.0.1" and not TOKEN:
