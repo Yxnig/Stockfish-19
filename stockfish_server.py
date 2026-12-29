@@ -1,5 +1,6 @@
 """
-Small HTTP server around a local Stockfish binary (use the Stockfish 19 build).
+Flask HTTP wrapper around Stockfish 19 with optional Syzygy probing and
+an advisory forced-mate classifier hook (never alters mate/eval scores).
 """
 import os
 import queue
@@ -7,12 +8,16 @@ import re
 import subprocess
 import threading
 
+import chess
 from flask import Flask, jsonify, request
+
+from mate_classifier_hook import MateClassifierHook
 
 ENGINE_PATH = os.environ.get("STOCKFISH_PATH", "stockfish")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "5000"))
 TOKEN = os.environ.get("TOKEN", "")
+CLASSIFIER_WEIGHTS = os.environ.get("MATE_CLASSIFIER_WEIGHTS", "")
 
 
 def _available_memory_mb():
@@ -77,8 +82,6 @@ MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
 DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "12000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
-SYZYGY_PROBE_DEPTH = int(os.environ.get("SYZYGY_PROBE_DEPTH", "1"))
-SYZYGY_PROBE_LIMIT = int(os.environ.get("SYZYGY_PROBE_LIMIT", "7"))
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
 
 CLEAR_WIN_CP = 150
@@ -132,6 +135,7 @@ class Engine:
         self.proc = None
         self.q = None
         self.pondering = False
+        self.classifier = MateClassifierHook(weights_path=CLASSIFIER_WEIGHTS or None)
 
     def _send(self, text):
         self.proc.stdin.write(text + "\n")
@@ -180,8 +184,6 @@ class Engine:
         self._send("setoption name Move Overhead value 30")
         if SYZYGY_PATH:
             self._send(f"setoption name SyzygyPath value {SYZYGY_PATH}")
-            self._send(f"setoption name SyzygyProbeDepth value {SYZYGY_PROBE_DEPTH}")
-            self._send(f"setoption name SyzygyProbeLimit value {SYZYGY_PROBE_LIMIT}")
         self._send("isready")
         self._wait_for("readyok")
 
@@ -246,10 +248,7 @@ class Engine:
     def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1, mate_plies=None):
         self._send(f"setoption name MultiPV value {multipv}")
         self._send(poscmd)
-        if mate_plies is not None:
-            go = f"go mate {mate_plies} movetime {movetime}"
-        else:
-            go = f"go depth {depth} movetime {movetime}"
+        go = f"go mate {mate_plies} movetime {movetime}" if mate_plies else f"go depth {depth} movetime {movetime}"
         if searchmoves:
             go += " searchmoves " + " ".join(searchmoves)
         self._send(go)
@@ -258,7 +257,6 @@ class Engine:
         trace = []
         reached = 0
         nodes = 0
-        nps = 0
         tbhits = 0
         best = None
         while True:
@@ -275,9 +273,6 @@ class Engine:
                 m = re.search(r"\bnodes (\d+)", line)
                 if m and idx == 1:
                     nodes = int(m.group(1))
-                m = re.search(r"\bnps (\d+)", line)
-                if m and idx == 1:
-                    nps = int(m.group(1))
                 m = re.search(r"\btbhits (\d+)", line)
                 if m and idx == 1:
                     tbhits = int(m.group(1))
@@ -302,7 +297,6 @@ class Engine:
             "mate": first.get("mate"),
             "depth": reached,
             "nodes": nodes,
-            "nps": nps,
             "tbhits": tbhits,
             "lines": lines,
             "trace": trace,
@@ -358,41 +352,6 @@ class Engine:
             return True
         return False
 
-    def _pick_brilliant(self, fen, poscmd, res, window):
-        lines = res["lines"]
-        if 1 not in lines:
-            return None
-        best_score = line_score(lines[1])
-        if best_score > BRILLIANT_MAX_CP or best_score < BRILLIANT_MIN_CP:
-            return None
-        me_white = fen.split(" ")[1] == "w"
-        base = material_diff(fen, me_white)
-        found = []
-        for idx in sorted(lines):
-            l = lines[idx]
-            pv = [m for m in l["pv"] if MOVE_RE.match(m)]
-            if not pv or l.get("mate") is not None:
-                continue
-            sc = line_score(l)
-            if sc < best_score - window:
-                continue
-            plies = min(len(pv), 6)
-            if plies % 2:
-                plies -= 1
-            if plies < 2:
-                continue
-            after = self._fen_of(self._pos_plus(poscmd, pv[:plies]))
-            if not after:
-                continue
-            sac = base - material_diff(after, me_white)
-            if sac >= BRILLIANT_MIN_SAC:
-                found.append((sc, sac, pv[0], l))
-        if not found:
-            return None
-        found.sort(key=lambda f: (f[0], f[1]), reverse=True)
-        _, _, move, l = found[0]
-        return move, l
-
     def analyse(
         self,
         fen,
@@ -401,29 +360,46 @@ class Engine:
         searchmoves=None,
         moves=None,
         brilliant=False,
-        window=None,
         stalemate_mode=False,
         extend=False,
         ponder=None,
         max_accuracy=False,
         mate_plies=None,
+        use_classifier=False,
+        allow_mate_ext=False,
     ):
-        window = BRILLIANT_WINDOW_CP if window is None else window
         with self.lock:
             if not self._alive():
                 self._start()
+            self.classifier.reset_stats()
+            ext_used = 0
+            wasted_ext = 0
             try:
                 self._stop_pondering()
                 ponder = PONDER_DEFAULT if ponder is None else ponder
                 poscmd, history_used = self._resolve_position(fen, moves)
 
-                if max_accuracy or mate_plies is not None:
+                effective_searchmoves = list(searchmoves) if searchmoves else None
+                effective_mate_plies = mate_plies
+                if use_classifier and self.classifier.enabled:
+                    board = chess.Board(fen)
+                    if effective_searchmoves:
+                        effective_searchmoves = self.classifier.order_moves(board, effective_searchmoves, movetime)
+                    if allow_mate_ext and mate_plies is not None:
+                        prev_plies = mate_plies
+                        effective_mate_plies, ext_used = self.classifier.extension_plies(
+                            board, mate_plies, movetime, ext_used
+                        )
+                        if effective_mate_plies > prev_plies:
+                            wasted_ext = ext_used
+
+                if max_accuracy or effective_mate_plies is not None:
                     brilliant = False
                 mpv = BRILLIANT_MULTIPV if brilliant else 1
 
-                use_extend = extend and mate_plies is None
+                use_extend = extend and effective_mate_plies is None
                 first_time = max(100, int(movetime * 0.65)) if use_extend else movetime
-                res = self._search(poscmd, depth, first_time, searchmoves, mpv, mate_plies=mate_plies)
+                res = self._search(poscmd, depth, first_time, effective_searchmoves, mpv, mate_plies=effective_mate_plies)
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
 
                 extended = False
@@ -431,20 +407,15 @@ class Engine:
                 if use_extend and remaining_time >= 300 and best and best != "(none)":
                     unstable = self._unstable(res["trace"])
                     deeper_depth = min(MAX_DEPTH, depth + (12 if unstable else 6))
-                    r2 = self._search(poscmd, deeper_depth, remaining_time, searchmoves, mpv)
+                    r2 = self._search(poscmd, deeper_depth, remaining_time, effective_searchmoves, mpv)
                     if r2["best"] and r2["best"] != "(none)":
                         res = r2
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
                         extended = True
 
                 mate_priority = mate is not None and mate > 0
-                sacrifice = False
-                if brilliant and best and not mate_priority:
-                    pick = self._pick_brilliant(fen, poscmd, res, window)
-                    if pick:
-                        move, l = pick
-                        sacrifice = True
-                        best, cp, mate = move, l.get("cp"), l.get("mate")
+                if mate_priority and ext_used > 0:
+                    wasted_ext = 0
 
                 stalemate_played = False
                 if stalemate_mode and best and not mate_priority:
@@ -456,11 +427,10 @@ class Engine:
                         or (mat <= -3 and (cp is None or cp <= -80))
                     )
                     if losing:
-                        for cand in (searchmoves or self._legal_moves(poscmd)):
+                        for cand in (effective_searchmoves or self._legal_moves(poscmd)):
                             if self._result_after(poscmd, cand) == "stalemate":
                                 best, cp, mate = cand, 0, None
                                 stalemate_played = True
-                                sacrifice = False
                                 break
 
                 avoided = False
@@ -471,9 +441,8 @@ class Engine:
                         if self._result_after(poscmd, best) != "stalemate":
                             break
                         avoided = True
-                        sacrifice = False
                         banned.add(best)
-                        pool = searchmoves or self._legal_moves(poscmd)
+                        pool = effective_searchmoves or self._legal_moves(poscmd)
                         others = [m for m in pool if m not in banned]
                         if not others:
                             break
@@ -482,7 +451,7 @@ class Engine:
                             break
                         best, cp, mate, reached = r2["best"], r2["cp"], r2["mate"], r2["depth"]
 
-                if ponder and best and not sacrifice and not avoided and not stalemate_played:
+                if ponder and best and not avoided and not stalemate_played:
                     pv = (res["lines"].get(1) or {}).get("pv") or []
                     if len(pv) >= 2 and pv[0] == best and MOVE_RE.match(pv[1]):
                         self._start_pondering(poscmd, best, pv[1])
@@ -503,16 +472,19 @@ class Engine:
             "mate": None if mate is None else sign * mate,
             "depth": reached,
             "nodes": res["nodes"],
-            "nps": res["nps"],
             "tbhits": res["tbhits"],
             "stalemate_avoided": avoided,
             "stalemate_played": stalemate_played,
-            "sacrifice": sacrifice,
             "history_used": history_used,
             "extended": extended,
             "pondering": self.pondering,
             "mate_priority": mate_priority,
             "principal_variation": ((res.get("lines", {}).get(1) or {}).get("pv") or []),
+            "classifier_calls": self.classifier.calls,
+            "classifier_cache_hits": self.classifier.cache_hits,
+            "classifier_ms": round(self.classifier.inference_ms, 3),
+            "extensions_used": ext_used,
+            "wasted_extensions": wasted_ext,
         }
 
 
@@ -530,16 +502,14 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", DEFAULT_DEPTH))
+        depth = max(1, min(int(data.get("depth", DEFAULT_DEPTH)), MAX_DEPTH))
     except (TypeError, ValueError):
         depth = DEFAULT_DEPTH
-    depth = max(1, min(depth, MAX_DEPTH))
 
     try:
-        movetime = int(data.get("movetime", DEFAULT_MOVETIME))
+        movetime = max(100, min(int(data.get("movetime", DEFAULT_MOVETIME)), MAX_MS))
     except (TypeError, ValueError):
         movetime = DEFAULT_MOVETIME
-    movetime = max(100, min(movetime, MAX_MS))
 
     mate_plies = None
     if "mate" in data and data["mate"] is not None:
@@ -571,6 +541,8 @@ def analyse_endpoint():
     extend = data.get("extend", True) is True
     ponder = data.get("ponder")
     ponder = None if ponder is None else (ponder is True)
+    use_classifier = data.get("use_classifier") is True
+    allow_mate_ext = data.get("allow_mate_ext") is True
 
     try:
         result = engine.analyse(
@@ -580,12 +552,13 @@ def analyse_endpoint():
             searchmoves,
             moves,
             brilliant,
-            None,
             stalemate_mode,
             extend,
             ponder,
             max_accuracy,
             mate_plies=mate_plies,
+            use_classifier=use_classifier,
+            allow_mate_ext=allow_mate_ext,
         )
     except Exception:
         return jsonify({"error": "engine error"}), 500
@@ -596,14 +569,8 @@ def analyse_endpoint():
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "classifier_enabled": engine.classifier.enabled})
 
 
 if __name__ == "__main__":
-    print(f"Stockfish server on http://{HOST}:{PORT}  (engine: {ENGINE_PATH})")
-    print(f"threads: {THREADS}, hash: {HASH_MB} MB, max depth: {MAX_DEPTH}, max time: {MAX_MS} ms")
-    if SYZYGY_PATH:
-        print(f"Syzygy tablebases: {SYZYGY_PATH} (probe depth {SYZYGY_PROBE_DEPTH}, limit {SYZYGY_PROBE_LIMIT})")
-    if HOST != "127.0.0.1" and not TOKEN:
-        print("WARNING: listening on the network without a TOKEN.")
     app.run(host=HOST, port=PORT, threaded=True)
