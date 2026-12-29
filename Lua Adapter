@@ -1,0 +1,32 @@
+-- Inside Stockfishlua.Json_2.txt fetchServer(fen, depth, searchmoves, movetime)
+local isBullet = (STATE.bullet == true)
+local maxAcc = (STATE.maxAccuracy == true)
+
+local body = HttpService:JSONEncode({
+    fen = fen,
+    moves = STATE.curMoves,
+    depth = depth,
+    movetime = movetime,
+    searchmoves = searchmoves,
+    brilliant = STATE.brilliantMode == true,
+    stalemate = STATE.stalemateMode == true,
+    extend = (not maxAcc) and (STATE.extendSearch == true),
+    ponder = STATE.ponder == true,
+    max_accuracy = maxAcc,
+    use_classifier = (not isBullet) and (not maxAcc) and (STATE.useMateClassifier ~= false),
+    allow_mate_ext = (not isBullet) and (not maxAcc) and (STATE.allowMateExt == true),
+    mate_plies = STATE.targetMatePlies,
+    tablebase = STATE.tablebase == true,
+})
+
+-- After decoding `d`:
+STATE.lastMeta = {
+    nodes = d.nodes,
+    tbhits = d.tbhits,
+    classifier_calls = d.classifier_calls,
+    classifier_cache_hits = d.classifier_cache_hits,
+    classifier_ms = d.classifier_ms,
+    extensions_used = d.extensions_used,
+    wasted_extensions = d.wasted_extensions,
+}
+return d.bestmove, d.eval, d.mate, d.sacrifice, d.stalemate_played
