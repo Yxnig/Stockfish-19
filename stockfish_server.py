@@ -83,7 +83,31 @@ def default_hash_mb():
         return 128
 
 
-THREADS = max(1, min(8, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))))
+def _effective_cpus():
+    """CPUs this process may really use. os.cpu_count() reports the whole host inside containers."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:  # Windows, macOS
+        n = os.cpu_count() or 1
+    for quota_file, period_file in (
+        ("/sys/fs/cgroup/cpu.max", None),
+        ("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ):
+        try:
+            with open(quota_file) as f:
+                parts = f.read().split()
+            if period_file:
+                with open(period_file) as f:
+                    parts.append(f.read().strip())
+            quota, period = int(parts[0]), int(parts[1])  # "max" raises ValueError: no limit
+            if quota > 0 and period > 0:
+                n = min(n, max(1, quota // period))
+        except (OSError, ValueError, IndexError):
+            pass
+    return max(1, n)
+
+
+THREADS = max(1, min(1024, int(os.environ.get("THREADS", str(_effective_cpus())))))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
 MAX_MS = int(os.environ.get("MAX_MS", "120000"))
@@ -302,21 +326,44 @@ class Engine:
                 break
         return fen
 
-    def _resolve_position(self, fen, moves, chess960):
-        if moves and not chess960:
-            cmd = "position startpos moves " + " ".join(moves)
+    def _resolve_position(self, fen, moves, chess960, start_fen=None):
+        """Return (position command, history_used).
+
+        Stockfish 19 exits on an illegal move, so history is checked before it is sent.
+        `moves` is the game so far, played from `start_fen` (default: the normal start).
+        If it does not lead to `fen`, only `fen` is sent.
+        """
+        plain = f"position fen {fen}"
+        if not moves:
+            return plain, False
+        root = f"position fen {start_fen}" if start_fen else "position startpos"
+
+        if _chess is not None:
             try:
-                got = self._fen_of(cmd)
-            except RuntimeError:
-                self._restart()
-                self._apply_chess960_option(chess960)
-                got = None
-            if got and fen_key(got) == fen_key(fen):
-                return cmd, True
-        cmd = f"position fen {fen}"
-        if moves:
-            cmd += " moves " + " ".join(moves)
-        return cmd, False
+                board = _chess.Board(start_fen or _chess.STARTING_FEN, chess960=chess960)
+                target = _chess.Board(fen, chess960=chess960)
+                played = []
+                for text in moves:
+                    move = board.parse_uci(text)  # raises ValueError if illegal
+                    played.append(board.uci(move))  # castling in the form this mode expects
+                    board.push(move)
+            except ValueError:
+                return plain, False
+            same = (
+                board.board_fen() == target.board_fen()
+                and board.turn == target.turn
+                and board.clean_castling_rights() == target.clean_castling_rights()
+            )
+            return (f"{root} moves {' '.join(played)}", True) if same else (plain, False)
+
+        # Without python-chess, let the engine check, and restart it if it dies.
+        cmd = f"{root} moves {' '.join(moves)}"
+        try:
+            got = self._fen_of(cmd)
+        except (RuntimeError, OSError):
+            self._restart()
+            return plain, False
+        return (cmd, True) if got and fen_key(got) == fen_key(fen) else (plain, False)
 
     def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1, mate_plies=None):
         self._send(f"setoption name MultiPV value {multipv}")
@@ -485,6 +532,7 @@ class Engine:
         use_classifier=False,
         allow_mate_ext=False,
         chess960=None,
+        start_fen=None,
     ):
         window = BRILLIANT_WINDOW_CP if window is None else window
         want_960 = self.chess960 if chess960 is None else bool(chess960)
@@ -493,18 +541,15 @@ class Engine:
                 self.chess960 = want_960
                 self._start()
             try:
-                ponder_hit = False
-                if self.ponder_ctx and moves:
-                    expected_cmd = "position startpos moves " + " ".join(moves)
-                    if expected_cmd == self.ponder_ctx["poscmd"]:
-                        ponder_hit = True
+                ponder_ctx = self.ponder_ctx
                 self._stop_pondering()
 
                 if self.chess960 != want_960:
                     self._apply_chess960_option(want_960)
 
                 ponder = PONDER_DEFAULT if ponder is None else ponder
-                poscmd, history_used = self._resolve_position(fen, moves, want_960)
+                poscmd, history_used = self._resolve_position(fen, moves, want_960, start_fen)
+                ponder_hit = bool(ponder_ctx) and ponder_ctx["poscmd"] == poscmd
 
                 MATE_HOOK.reset_stats()
                 ordered_searchmoves = list(searchmoves) if searchmoves else None
@@ -699,6 +744,19 @@ def analyse_endpoint():
         else:
             return jsonify({"error": "invalid moves"}), 400
 
+    start_fen = data.get("start_fen")
+    if start_fen is not None:
+        if not isinstance(start_fen, str) or not FEN_RE.match(start_fen.strip()):
+            return jsonify({"error": "invalid start_fen"}), 400
+        start_fen = start_fen.strip()
+
+    # A position without exactly one king each makes Stockfish exit, losing its hash.
+    for candidate in (fen, start_fen):
+        if candidate:
+            placement = candidate.split()[0]
+            if placement.count("K") != 1 or placement.count("k") != 1:
+                return jsonify({"error": "invalid fen"}), 400
+
     chess960 = data.get("chess960")
     chess960 = None if chess960 is None else (chess960 is True)
 
@@ -728,6 +786,7 @@ def analyse_endpoint():
             use_classifier=use_classifier,
             allow_mate_ext=allow_mate_ext,
             chess960=chess960,
+            start_fen=start_fen,
         )
     except Exception:
         return jsonify({"error": "engine error"}), 500
