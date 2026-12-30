@@ -111,13 +111,13 @@ THREADS = max(1, min(1024, int(os.environ.get("THREADS", str(_effective_cpus()))
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
 MAX_MS = int(os.environ.get("MAX_MS", "120000"))
-DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
 DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "12000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 SYZYGY_PROBE_DEPTH = int(os.environ.get("SYZYGY_PROBE_DEPTH", "1"))
 SYZYGY_PROBE_LIMIT = int(os.environ.get("SYZYGY_PROBE_LIMIT", "7"))
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
 CHESS960_DEFAULT = os.environ.get("CHESS960", "0") == "1"
+MOVE_OVERHEAD_MS = int(os.environ.get("MOVE_OVERHEAD", "300"))  # covers network delay in clock mode
 
 CLEAR_WIN_CP = 150
 LOSING_CP = -150
@@ -263,7 +263,7 @@ class Engine:
         self._send(f"setoption name Hash value {HASH_MB}")
         self._send("setoption name Skill Level value 20")
         self._send("setoption name UCI_LimitStrength value false")
-        self._send("setoption name Move Overhead value 30")
+        self._send(f"setoption name Move Overhead value {MOVE_OVERHEAD_MS}")
         if SYZYGY_PATH:
             self._send(f"setoption name SyzygyPath value {SYZYGY_PATH}")
             self._send(f"setoption name SyzygyProbeDepth value {SYZYGY_PROBE_DEPTH}")
@@ -365,11 +365,13 @@ class Engine:
             return plain, False
         return (cmd, True) if got and fen_key(got) == fen_key(fen) else (plain, False)
 
-    def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1, mate_plies=None):
+    def _search(self, poscmd, depth, movetime, searchmoves=None, multipv=1, mate_plies=None, clock=None):
         self._send(f"setoption name MultiPV value {multipv}")
         self._send(poscmd)
         if mate_plies is not None:
             go = f"go mate {mate_plies} movetime {movetime}"
+        elif clock:
+            go = f"go {clock}"  # Stockfish manages its own time
         else:
             go = f"go depth {depth} movetime {movetime}"
         if searchmoves:
@@ -533,6 +535,7 @@ class Engine:
         allow_mate_ext=False,
         chess960=None,
         start_fen=None,
+        clock=None,
     ):
         window = BRILLIANT_WINDOW_CP if window is None else window
         want_960 = self.chess960 if chess960 is None else bool(chess960)
@@ -564,7 +567,10 @@ class Engine:
                 use_extend = extend and mate_plies is None
                 effective_movetime = int(movetime * 1.15) if ponder_hit else movetime
                 first_time = max(100, int(effective_movetime * 0.65)) if use_extend else effective_movetime
-                res = self._search(poscmd, depth, first_time, ordered_searchmoves, mpv, mate_plies=mate_plies)
+                res = self._search(
+                    poscmd, depth, first_time, ordered_searchmoves, mpv,
+                    mate_plies=mate_plies, clock=clock,
+                )
                 best, cp, mate, reached = res["best"], res["cp"], res["mate"], res["depth"]
 
                 extended = False
@@ -704,12 +710,6 @@ def analyse_endpoint():
         return jsonify({"error": "invalid fen"}), 400
 
     try:
-        depth = int(data.get("depth", DEFAULT_DEPTH))
-    except (TypeError, ValueError):
-        depth = DEFAULT_DEPTH
-    depth = max(1, min(depth, MAX_DEPTH))
-
-    try:
         movetime = int(data.get("movetime", DEFAULT_MOVETIME))
     except (TypeError, ValueError):
         movetime = DEFAULT_MOVETIME
@@ -737,6 +737,8 @@ def analyse_endpoint():
 
     moves = None
     raw_moves = data.get("moves")
+    if isinstance(raw_moves, (list, tuple)):
+        raw_moves = " ".join(str(m) for m in raw_moves)
     if isinstance(raw_moves, str) and raw_moves.strip():
         parts = raw_moves.split()
         if len(parts) <= 800 and all(MOVE_RE.match(p) for p in parts):
@@ -761,13 +763,28 @@ def analyse_endpoint():
     chess960 = None if chess960 is None else (chess960 is True)
 
     max_accuracy = data.get("max_accuracy") is True
-    brilliant = data.get("brilliant") is True and not max_accuracy
     stalemate_mode = data.get("stalemate") is True
-    extend = data.get("extend", True) is True
     ponder = data.get("ponder")
     ponder = None if ponder is None else (ponder is True)
     use_classifier = data.get("use_classifier") is True and not max_accuracy
     allow_mate_ext = data.get("allow_mate_ext") is True and not max_accuracy
+
+    # Full strength: the request's depth, brilliant and extend settings are ignored.
+    depth = MAX_DEPTH   # a low depth from the client would cap strength
+    brilliant = False   # it can choose a sacrifice over the best move
+    extend = False      # one full-length search instead of two split ones
+
+    # Optional game clock, in milliseconds
+    clock = None
+    try:
+        times = {k: int(data[k]) for k in ("wtime", "btime", "winc", "binc") if data.get(k) is not None}
+    except (TypeError, ValueError):
+        return jsonify({"error": "invalid clock"}), 400
+    if "wtime" in times and "btime" in times:
+        # capped at 10 minutes so one move can't outlast the server's engine timeout
+        times = {k: max(100 if k.endswith("time") else 0, min(v, 600000)) for k, v in times.items()}
+        clock = " ".join(f"{k} {v}" for k, v in times.items())
+        movetime = min(movetime, 1000)  # keeps any follow-up search short
 
     try:
         result = engine.analyse(
@@ -787,6 +804,7 @@ def analyse_endpoint():
             allow_mate_ext=allow_mate_ext,
             chess960=chess960,
             start_fen=start_fen,
+            clock=clock,
         )
     except Exception:
         return jsonify({"error": "engine error"}), 500
