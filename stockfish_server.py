@@ -109,12 +109,17 @@ def default_hash_mb():
         return 256
 
 # Resource-aware defaults: avoid over-allocating CPU or host RAM in a container.
-THREADS = max(1, min(8, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1))))))
+# Conservative container-aware defaults. Override these only after checking
+# the CPU and RAM limits available to this server.
+THREADS = max(
+    1,
+    min(4, int(os.environ.get("THREADS", str(max(1, os.cpu_count() or 1)))))
+)
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
-MAX_MS = int(os.environ.get("MAX_MS", "30000"))
+MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
-DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "12000"))
+DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "20000"))
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
 # pondering: keep thinking about the expected reply while the opponent is on move
 PONDER_DEFAULT = os.environ.get("PONDER", "1") != "0"
