@@ -53,6 +53,8 @@ from flask import Flask, jsonify, request
 ENGINE_PATH = os.environ.get("STOCKFISH_PATH", "stockfish")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "5000"))
+
+# Keep the authentication token in environment variables.
 TOKEN = os.environ.get("TOKEN", "Rochess_Stockfish19_X7p9K2mQ8vL4")
 
 
@@ -135,10 +137,20 @@ THREADS = max(
 )
 
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
-MAX_DEPTH = int(os.environ.get("MAX_DEPTH", "99"))
+
+# HARD DEPTH LIMIT: normal and adaptive analysis cannot exceed 15.
+MAX_DEPTH = max(
+    1,
+    min(15, int(os.environ.get("MAX_DEPTH", "15")))
+)
+
 MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 
-DEFAULT_DEPTH = int(os.environ.get("DEFAULT_DEPTH", "99"))
+DEFAULT_DEPTH = max(
+    1,
+    min(MAX_DEPTH, int(os.environ.get("DEFAULT_DEPTH", "15")))
+)
+
 DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "20000"))
 
 BULLET_MOVETIME = max(
@@ -146,9 +158,10 @@ BULLET_MOVETIME = max(
     int(os.environ.get("BULLET_MOVETIME", "500"))
 )
 
+# Bullet Mode also has a maximum depth of 15.
 BULLET_MAX_DEPTH = max(
-    6,
-    int(os.environ.get("BULLET_MAX_DEPTH", "15"))
+    1,
+    min(MAX_DEPTH, int(os.environ.get("BULLET_MAX_DEPTH", "15")))
 )
 
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
@@ -458,6 +471,9 @@ class Engine:
         searchmoves=None,
         multipv=1
     ):
+        # Enforce the maximum depth for every search.
+        depth = max(1, min(int(depth), MAX_DEPTH))
+
         self._send(
             f"setoption name MultiPV value {multipv}"
         )
@@ -731,6 +747,9 @@ class Engine:
         max_accuracy=False,
         bullet_mode=False
     ):
+
+        # Enforce the maximum depth for every analysis request.
+        depth = max(1, min(int(depth), MAX_DEPTH))
 
         window = (
             BRILLIANT_WINDOW_CP
@@ -1121,6 +1140,7 @@ def analyse_endpoint():
     except (TypeError, ValueError):
         depth = DEFAULT_DEPTH
 
+    # Clamp all incoming requests to the maximum depth.
     depth = max(
         1,
         min(depth, MAX_DEPTH)
@@ -1254,7 +1274,10 @@ def health():
         "status": "awake",
         "engine": "Stockfish 19",
         "full_strength": True,
-        "wdl_enabled": True
+        "wdl_enabled": True,
+        "max_depth": MAX_DEPTH,
+        "default_depth": DEFAULT_DEPTH,
+        "bullet_max_depth": BULLET_MAX_DEPTH
     })
 
 
