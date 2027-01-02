@@ -1,4 +1,3 @@
-
 """
 Stockfish 19 HTTP Analysis Server
 
@@ -20,22 +19,6 @@ Install:
 
 Run:
     python stockfish_server.py
-
-Environment variables:
-    STOCKFISH_PATH
-    HOST
-    PORT
-    TOKEN
-    THREADS
-    HASH
-    MAX_DEPTH
-    MAX_MS
-    DEFAULT_DEPTH
-    DEFAULT_MOVETIME
-    BULLET_MOVETIME
-    BULLET_MAX_DEPTH
-    SYZYGY_PATH
-    PONDER
 """
 
 import os
@@ -55,9 +38,7 @@ ENGINE_PATH = os.environ.get("STOCKFISH_PATH", "stockfish")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "5000"))
 
-# Keep the authentication token in environment variables.
-# Set TOKEN in Render. Do not hardcode your private token.
-TOKEN = os.environ.get("TOKEN", "Rochess_Stockfish19_X7p9K2mQ8vL4")
+TOKEN = os.environ.get("TOKEN", "")
 
 
 def _available_memory_mb():
@@ -75,7 +56,10 @@ def _available_memory_mb():
         pass
 
     try:
-        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r") as f:
+        with open(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "r"
+        ) as f:
             value = int(f.read().strip())
 
         if 0 < value < (1 << 60):
@@ -92,7 +76,7 @@ def _available_memory_mb():
                     ("dwLength", ctypes.c_ulong),
                     ("dwMemoryLoad", ctypes.c_ulong),
                     ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullAvailTotal", ctypes.c_ulonglong),
                     ("ullTotalPageFile", ctypes.c_ulonglong),
                     ("ullAvailPageFile", ctypes.c_ulonglong),
                     ("ullTotalVirtual", ctypes.c_ulonglong),
@@ -102,15 +86,21 @@ def _available_memory_mb():
 
             st = MemStatus()
             st.dwLength = ctypes.sizeof(MemStatus)
+
             ctypes.windll.kernel32.GlobalMemoryStatusEx(
                 ctypes.byref(st)
             )
-            limits.append(st.ullTotalPhys // (1024 * 1024))
+
+            limits.append(
+                st.ullTotalPhys // (1024 * 1024)
+            )
+
         else:
             with open("/proc/meminfo") as f:
                 limits.append(
                     int(f.readline().split()[1]) // 1024
                 )
+
     except Exception:
         pass
 
@@ -138,32 +128,44 @@ THREADS = max(
     )
 )
 
-HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
-
-# MAXIMUM DEPTH: 18
-MAX_DEPTH = max(
-    1,
-    min(18, int(os.environ.get("MAX_DEPTH", "18")))
+HASH_MB = int(
+    os.environ.get("HASH", str(default_hash_mb()))
 )
 
-MAX_MS = int(os.environ.get("MAX_MS", "120000"))
+# MAXIMUM DEPTH: 24
+MAX_DEPTH = max(
+    1,
+    min(24, int(os.environ.get("MAX_DEPTH", "24")))
+)
+
+MAX_MS = int(
+    os.environ.get("MAX_MS", "120000")
+)
 
 DEFAULT_DEPTH = max(
     1,
-    min(MAX_DEPTH, int(os.environ.get("DEFAULT_DEPTH", "18")))
+    min(
+        MAX_DEPTH,
+        int(os.environ.get("DEFAULT_DEPTH", "24"))
+    )
 )
 
-DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "20000"))
+DEFAULT_MOVETIME = int(
+    os.environ.get("DEFAULT_MOVETIME", "20000")
+)
 
 BULLET_MOVETIME = max(
     100,
     int(os.environ.get("BULLET_MOVETIME", "500"))
 )
 
-# Bullet Mode maximum depth: 18
+# BULLET MAXIMUM DEPTH: 24
 BULLET_MAX_DEPTH = max(
     1,
-    min(MAX_DEPTH, int(os.environ.get("BULLET_MAX_DEPTH", "18")))
+    min(
+        MAX_DEPTH,
+        int(os.environ.get("BULLET_MAX_DEPTH", "24"))
+    )
 )
 
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
@@ -179,7 +181,9 @@ FEN_RE = re.compile(
     r"(?: \d{1,3} \d{1,4})?\Z"
 )
 
-MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+MOVE_RE = re.compile(
+    r"^[a-h][1-8][a-h][1-8][qrbn]?$"
+)
 
 PIECE_VALUES = {
     "p": 1,
@@ -250,19 +254,22 @@ def line_score(line):
             100000 - abs(mate) * 10
         ) * (1 if mate > 0 else -1)
 
-    return line.get("cp") if line.get("cp") is not None else 0
+    return (
+        line.get("cp")
+        if line.get("cp") is not None
+        else 0
+    )
 
 
 def wdl_to_percent(wdl):
-    """
-    Stockfish WDL values are normally expressed per 1000.
-    Convert them into percentages.
-    """
     if not isinstance(wdl, (list, tuple)) or len(wdl) != 3:
         return None
 
     try:
-        win, draw, loss = [max(0, int(x)) for x in wdl]
+        win, draw, loss = [
+            max(0, int(x))
+            for x in wdl
+        ]
     except (TypeError, ValueError):
         return None
 
@@ -279,9 +286,6 @@ def wdl_to_percent(wdl):
 
 
 def wdl_for_white(wdl, white_to_move):
-    """
-    Convert side-to-move WDL into White's perspective.
-    """
     if not wdl:
         return None
 
@@ -348,7 +352,9 @@ class Engine:
         def pump(proc, output_queue):
             try:
                 for line in proc.stdout:
-                    output_queue.put(line.rstrip("\r\n"))
+                    output_queue.put(
+                        line.rstrip("\r\n")
+                    )
             except Exception:
                 pass
 
@@ -363,16 +369,17 @@ class Engine:
         self._send("uci")
         self._wait_for("uciok")
 
-        self._send(f"setoption name Threads value {THREADS}")
-        self._send(f"setoption name Hash value {HASH_MB}")
+        self._send(
+            f"setoption name Threads value {THREADS}"
+        )
 
-        # Full Stockfish strength.
+        self._send(
+            f"setoption name Hash value {HASH_MB}"
+        )
+
         self._send("setoption name Skill Level value 20")
         self._send("setoption name UCI_LimitStrength value false")
-
-        # Request WDL information from Stockfish.
         self._send("setoption name UCI_ShowWDL value true")
-
         self._send("setoption name Move Overhead value 30")
 
         if SYZYGY_PATH:
@@ -401,7 +408,11 @@ class Engine:
 
     def _start_pondering(self, poscmd, best, reply):
         self._send("setoption name MultiPV value 1")
-        self._send(self._pos_plus(poscmd, [best, reply]))
+
+        self._send(
+            self._pos_plus(poscmd, [best, reply])
+        )
+
         self._send("go infinite")
         self.pondering = True
 
@@ -448,7 +459,10 @@ class Engine:
 
     def _resolve_position(self, fen, moves):
         if moves:
-            cmd = "position startpos moves " + " ".join(moves)
+            cmd = (
+                "position startpos moves "
+                + " ".join(moves)
+            )
 
             try:
                 got = self._fen_of(cmd)
@@ -473,8 +487,10 @@ class Engine:
         searchmoves=None,
         multipv=1
     ):
-        # Enforce the maximum depth for every search.
-        depth = max(1, min(int(depth), MAX_DEPTH))
+        depth = max(
+            1,
+            min(int(depth), MAX_DEPTH)
+        )
 
         self._send(
             f"setoption name MultiPV value {multipv}"
@@ -497,9 +513,16 @@ class Engine:
         while True:
             line = self._readline()
 
-            if line.startswith("info") and " score " in line and " pv " in line:
+            if (
+                line.startswith("info")
+                and " score " in line
+                and " pv " in line
+            ):
+                mi = re.search(
+                    r"\bmultipv (\d+)",
+                    line
+                )
 
-                mi = re.search(r"\bmultipv (\d+)", line)
                 idx = int(mi.group(1)) if mi else 1
 
                 entry = {
@@ -509,7 +532,10 @@ class Engine:
                     "wdl": None
                 }
 
-                m = re.search(r"\bdepth (\d+)", line)
+                m = re.search(
+                    r"\bdepth (\d+)",
+                    line
+                )
 
                 if m:
                     entry["depth"] = int(m.group(1))
@@ -517,17 +543,22 @@ class Engine:
                     if idx == 1:
                         reached = entry["depth"]
 
-                m = re.search(r"\bscore cp (-?\d+)", line)
+                m = re.search(
+                    r"\bscore cp (-?\d+)",
+                    line
+                )
 
                 if m:
                     entry["cp"] = int(m.group(1))
 
-                m = re.search(r"\bscore mate (-?\d+)", line)
+                m = re.search(
+                    r"\bscore mate (-?\d+)",
+                    line
+                )
 
                 if m:
                     entry["mate"] = int(m.group(1))
 
-                # Capture Stockfish WDL information.
                 m = re.search(
                     r"\bwdl (\d+) (\d+) (\d+)",
                     line
@@ -540,11 +571,17 @@ class Engine:
                         int(m.group(3))
                     ]
 
-                entry["pv"] = line.split(" pv ", 1)[1].split()
+                entry["pv"] = (
+                    line.split(" pv ", 1)[1].split()
+                )
 
                 lines[idx] = entry
 
-                if idx == 1 and entry["pv"] and "depth" in entry:
+                if (
+                    idx == 1
+                    and entry["pv"]
+                    and "depth" in entry
+                ):
                     trace.append((
                         entry["depth"],
                         entry["pv"][0],
@@ -553,7 +590,13 @@ class Engine:
 
             elif line.startswith("bestmove"):
                 parts = line.split()
-                best = parts[1] if len(parts) > 1 else None
+
+                best = (
+                    parts[1]
+                    if len(parts) > 1
+                    else None
+                )
+
                 break
 
         first = lines.get(1, {})
@@ -591,7 +634,10 @@ class Engine:
         return moves
 
     def _result_after(self, poscmd, move):
-        self._send(self._pos_plus(poscmd, [move]))
+        self._send(
+            self._pos_plus(poscmd, [move])
+        )
+
         self._send("go depth 2")
 
         mate0 = False
@@ -600,7 +646,10 @@ class Engine:
         while True:
             line = self._readline()
 
-            if line.startswith("info") and "score mate 0" in line:
+            if (
+                line.startswith("info")
+                and "score mate 0" in line
+            ):
                 mate0 = True
 
             elif line.startswith("bestmove"):
@@ -610,10 +659,15 @@ class Engine:
                     len(parts) > 1
                     and parts[1] == "(none)"
                 )
+
                 break
 
         if no_move:
-            return "checkmate" if mate0 else "stalemate"
+            return (
+                "checkmate"
+                if mate0
+                else "stalemate"
+            )
 
         return None
 
@@ -634,8 +688,16 @@ class Engine:
             return False
 
         last = depths[-5:]
-        moves = [by_depth[d][0] for d in last]
-        scores = [by_depth[d][1] for d in last]
+
+        moves = [
+            by_depth[d][0]
+            for d in last
+        ]
+
+        scores = [
+            by_depth[d][1]
+            for d in last
+        ]
 
         if len(set(moves[-3:])) > 1:
             return True
@@ -667,7 +729,10 @@ class Engine:
 
         best_score = line_score(lines[1])
 
-        if best_score > BRILLIANT_MAX_CP or best_score < BRILLIANT_MIN_CP:
+        if (
+            best_score > BRILLIANT_MAX_CP
+            or best_score < BRILLIANT_MIN_CP
+        ):
             return None
 
         me_white = fen.split(" ")[1] == "w"
@@ -700,7 +765,10 @@ class Engine:
                 continue
 
             after = self._fen_of(
-                self._pos_plus(poscmd, pv[:plies])
+                self._pos_plus(
+                    poscmd,
+                    pv[:plies]
+                )
             )
 
             if not after:
@@ -750,8 +818,10 @@ class Engine:
         bullet_mode=False
     ):
 
-        # Enforce the maximum depth for every analysis request.
-        depth = max(1, min(int(depth), MAX_DEPTH))
+        depth = max(
+            1,
+            min(int(depth), MAX_DEPTH)
+        )
 
         window = (
             BRILLIANT_WINDOW_CP
@@ -775,8 +845,15 @@ class Engine:
 
                 # Bullet mode.
                 if bullet_mode:
-                    depth = min(depth, BULLET_MAX_DEPTH)
-                    movetime = min(movetime, BULLET_MOVETIME)
+                    depth = min(
+                        depth,
+                        BULLET_MAX_DEPTH
+                    )
+
+                    movetime = min(
+                        movetime,
+                        BULLET_MOVETIME
+                    )
 
                     brilliant = False
                     extend = False
@@ -829,7 +906,9 @@ class Engine:
                     and best
                     and best != "(none)"
                 ):
-                    unstable = self._unstable(res["trace"])
+                    unstable = self._unstable(
+                        res["trace"]
+                    )
 
                     deeper_depth = min(
                         MAX_DEPTH,
@@ -844,7 +923,10 @@ class Engine:
                         mpv
                     )
 
-                    if r2["best"] and r2["best"] != "(none)":
+                    if (
+                        r2["best"]
+                        and r2["best"] != "(none)"
+                    ):
                         res = r2
 
                         best = r2["best"]
@@ -856,7 +938,8 @@ class Engine:
 
                 # Forced mate priority.
                 mate_priority = (
-                    mate is not None and mate > 0
+                    mate is not None
+                    and mate > 0
                 )
 
                 sacrifice = False
@@ -891,11 +974,20 @@ class Engine:
                     )
 
                     losing = (
-                        (cp is not None and cp <= LOSING_CP)
-                        or (mate is not None and mate < 0)
+                        (
+                            cp is not None
+                            and cp <= LOSING_CP
+                        )
+                        or (
+                            mate is not None
+                            and mate < 0
+                        )
                         or (
                             mat <= -3
-                            and (cp is None or cp <= -80)
+                            and (
+                                cp is None
+                                or cp <= -80
+                            )
                         )
                     )
 
@@ -921,14 +1013,23 @@ class Engine:
                 avoided = False
 
                 clearly_winning = (
-                    (mate is not None and mate > 0)
-                    or (cp is not None and cp >= CLEAR_WIN_CP)
+                    (
+                        mate is not None
+                        and mate > 0
+                    )
+                    or (
+                        cp is not None
+                        and cp >= CLEAR_WIN_CP
+                    )
                 )
 
                 if (
                     best
                     and clearly_winning
-                    and not (mate is not None and mate > 0)
+                    and not (
+                        mate is not None
+                        and mate > 0
+                    )
                 ):
                     banned = set()
 
@@ -987,7 +1088,7 @@ class Engine:
                     and not stalemate_played
                 ):
                     pv = (
-                        res["lines"].get(1) or {}
+                        res.get("lines", {}).get(1) or {}
                     ).get("pv") or []
 
                     if (
@@ -1016,10 +1117,12 @@ class Engine:
         # FINAL EVALUATION AND WDL
         # ====================================================
 
-        white_to_move = fen.split(" ")[1] == "w"
+        white_to_move = (
+            fen.split(" ")[1] == "w"
+        )
+
         sign = 1 if white_to_move else -1
 
-        # Stockfish WDL is from the side-to-move perspective.
         raw_wdl = res.get("wdl")
 
         wdl_side = wdl_to_percent(raw_wdl)
@@ -1059,7 +1162,8 @@ class Engine:
             "pondering": self.pondering,
 
             "mate_priority": bool(
-                mate is not None and mate > 0
+                mate is not None
+                and mate > 0
             ),
 
             "principal_variation": (
@@ -1070,13 +1174,9 @@ class Engine:
 
             "bullet_mode": bool(bullet_mode),
 
-            # WDL from the side-to-move perspective.
             "wdl": wdl_side,
-
-            # WDL converted to White's perspective.
             "white_wdl": wdl_white,
 
-            # Convenience fields.
             "win_probability": (
                 wdl_side["win"]
                 if wdl_side
@@ -1111,7 +1211,10 @@ engine = Engine()
 @app.route("/analyse", methods=["POST"])
 def analyse_endpoint():
 
-    if TOKEN and request.headers.get("X-Token") != TOKEN:
+    if (
+        TOKEN
+        and request.headers.get("X-Token") != TOKEN
+    ):
         return jsonify({
             "error": "unauthorized"
         }), 401
@@ -1132,7 +1235,9 @@ def analyse_endpoint():
     bullet_mode = (
         data.get("bullet") is True
         or data.get("bullet_mode") is True
-        or str(data.get("mode", "")).strip().lower() == "bullet"
+        or str(
+            data.get("mode", "")
+        ).strip().lower() == "bullet"
     )
 
     try:
@@ -1142,7 +1247,6 @@ def analyse_endpoint():
     except (TypeError, ValueError):
         depth = DEFAULT_DEPTH
 
-    # Clamp all incoming requests to the maximum depth.
     depth = max(
         1,
         min(depth, MAX_DEPTH)
@@ -1161,8 +1265,15 @@ def analyse_endpoint():
     )
 
     if bullet_mode:
-        depth = min(depth, BULLET_MAX_DEPTH)
-        movetime = min(movetime, BULLET_MOVETIME)
+        depth = min(
+            depth,
+            BULLET_MAX_DEPTH
+        )
+
+        movetime = min(
+            movetime,
+            BULLET_MOVETIME
+        )
 
     # Search moves.
     searchmoves = None
@@ -1174,7 +1285,10 @@ def analyse_endpoint():
 
         if (
             len(parts) > 256
-            or not all(MOVE_RE.match(p) for p in parts)
+            or not all(
+                MOVE_RE.match(p)
+                for p in parts
+            )
         ):
             return jsonify({
                 "error": "invalid searchmoves"
@@ -1192,7 +1306,10 @@ def analyse_endpoint():
 
         if (
             len(parts) <= 800
-            and all(MOVE_RE.match(p) for p in parts)
+            and all(
+                MOVE_RE.match(p)
+                for p in parts
+            )
         ):
             moves = parts
         else:
@@ -1201,7 +1318,9 @@ def analyse_endpoint():
             }), 400
 
     # Boolean options.
-    max_accuracy = data.get("max_accuracy") is True
+    max_accuracy = (
+        data.get("max_accuracy") is True
+    )
 
     brilliant = (
         data.get("brilliant") is True
@@ -1323,25 +1442,11 @@ if __name__ == "__main__":
         f"max depth {BULLET_MAX_DEPTH}"
     )
 
-    print(
-        "Strength limiting: disabled"
-    )
-
-    print(
-        "Skill Level: 20"
-    )
-
-    print(
-        "WDL reporting: enabled"
-    )
-
-    print(
-        "Forced-mate priority: enabled"
-    )
-
-    print(
-        "Adaptive deepening: enabled"
-    )
+    print("Strength limiting: disabled")
+    print("Skill Level: 20")
+    print("WDL reporting: enabled")
+    print("Forced-mate priority: enabled")
+    print("Adaptive deepening: enabled")
 
     if SYZYGY_PATH:
         print(
