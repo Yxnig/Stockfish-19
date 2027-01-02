@@ -148,7 +148,7 @@ BULLET_MOVETIME = max(
 
 BULLET_MAX_DEPTH = max(
     6,
-    int(os.environ.get("BULLET_MAX_DEPTH", "14"))
+    int(os.environ.get("BULLET_MAX_DEPTH", "15"))
 )
 
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
