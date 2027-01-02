@@ -1,6 +1,7 @@
 
 """
 Stockfish 19 HTTP Analysis Server
+
 Features:
 - Full-strength Stockfish (no artificial Elo restriction)
 - WDL win/draw/loss probabilities
@@ -55,6 +56,7 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "5000"))
 
 # Keep the authentication token in environment variables.
+# Set TOKEN in Render. Do not hardcode your private token.
 TOKEN = os.environ.get("TOKEN", "Rochess_Stockfish19_X7p9K2mQ8vL4")
 
 
@@ -138,17 +140,17 @@ THREADS = max(
 
 HASH_MB = int(os.environ.get("HASH", str(default_hash_mb())))
 
-# HARD DEPTH LIMIT: normal and adaptive analysis cannot exceed 15.
+# MAXIMUM DEPTH: 18
 MAX_DEPTH = max(
     1,
-    min(15, int(os.environ.get("MAX_DEPTH", "15")))
+    min(18, int(os.environ.get("MAX_DEPTH", "18")))
 )
 
 MAX_MS = int(os.environ.get("MAX_MS", "120000"))
 
 DEFAULT_DEPTH = max(
     1,
-    min(MAX_DEPTH, int(os.environ.get("DEFAULT_DEPTH", "15")))
+    min(MAX_DEPTH, int(os.environ.get("DEFAULT_DEPTH", "18")))
 )
 
 DEFAULT_MOVETIME = int(os.environ.get("DEFAULT_MOVETIME", "20000"))
@@ -158,10 +160,10 @@ BULLET_MOVETIME = max(
     int(os.environ.get("BULLET_MOVETIME", "500"))
 )
 
-# Bullet Mode also has a maximum depth of 15.
+# Bullet Mode maximum depth: 18
 BULLET_MAX_DEPTH = max(
     1,
-    min(MAX_DEPTH, int(os.environ.get("BULLET_MAX_DEPTH", "15")))
+    min(MAX_DEPTH, int(os.environ.get("BULLET_MAX_DEPTH", "18")))
 )
 
 SYZYGY_PATH = os.environ.get("SYZYGY_PATH", "")
