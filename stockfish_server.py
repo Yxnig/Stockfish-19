@@ -812,7 +812,7 @@ class Engine:
 
                     deeper_depth = min(
                         MAX_DEPTH,
-                        depth + (12 if unstable else 6)
+                        depth + (15 if unstable else 6)
                     )
 
                     r2 = self._search(
